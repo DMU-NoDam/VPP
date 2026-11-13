@@ -54,7 +54,12 @@ from streamlit.delta_generator import DeltaGenerator
 
 import analysis_view
 import logic
+<<<<<<< HEAD
 import page_analysis_view as an_page  # 같은 이름의 페이지 함수(page_analysis_view)와 겹치지 않게
+=======
+import page_carbon
+import page_scenarios
+>>>>>>> a4a87fb (feat(dashboard): 탄소 감축 목표별 비용과 발전량 비교 화면 추가)
 import page_stochastic_test
 import page_vpp_view as vpp_page  # 같은 이름의 페이지 함수(page_vpp_view)와 겹치지 않게
 import vpp_view
@@ -2016,6 +2021,14 @@ def _run_pages() -> None:
         # 탄소·ESS 기간 분석 (과제 모듈 3). 예전 분석 상세·시간대 데이터 탭을 대신한다
         st.Page(page_analysis_view, title="분석", icon=":material/insights:",
                 url_path="analysis"),
+        st.Page(page_data, title="시간대 데이터", icon=":material/table_chart:",
+                url_path="data"),
+        st.Page(page_carbon.render, title="탄소 감축 분석",
+                icon=":material/eco:", url_path="carbon"),
+        st.Page(
+            page_scenarios.render, title="시나리오 생성기",
+            icon=":material/stacked_line_chart:", url_path="scenarios",
+        ),
         st.Page(
             page_stochastic_test.render, title="Two-Stage 테스트",
             icon=":material/science:", url_path="stochastic-test",
@@ -2026,7 +2039,11 @@ def _run_pages() -> None:
     st.session_state["vpp_overview"] = True
     st.session_state["vpp_show_period"] = False
     # 사이드바 조정은 페이지 밖(여기)에서 그려야 페이지를 옮겨도 값이 유지된다.
+<<<<<<< HEAD
     if nav.url_path != "stochastic-test":
+=======
+    if nav.url_path not in ("scenarios", "stochastic-test", "carbon"):
+>>>>>>> a4a87fb (feat(dashboard): 탄소 감축 목표별 비용과 발전량 비교 화면 추가)
         st.session_state["vpp_ctx"] = build_context()
     nav.run()
 

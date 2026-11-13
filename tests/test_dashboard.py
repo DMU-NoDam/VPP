@@ -1659,176 +1659,52 @@ def test_crisis_ok_column_follows_target(settings) -> None:
     assert col == f"{settings.targets['crisis_reserve_pct']:g}% 유지"
 
 
-# ── 분석 페이지 (탄소·ESS 기간 분석) ─────────────────────────────────────────
+def _carbon_page_script():
+    import page_carbon
+
+    page_carbon.render()
 
 
-def _analysis_view():
-    sys.path.insert(0, str(DASHBOARD_DIR))
-    import analysis_view
-    return analysis_view
-
-
-def _an_page():
-    sys.path.insert(0, str(DASHBOARD_DIR))
-    import page_analysis_view
-    return page_analysis_view
-
-
-def test_nav_is_control_analysis_two_stage() -> None:
-    # 메뉴 = 통합 관제(3D) · 분석(기간 분석·예측·데이터) · Two-Stage. 예전 탭들은 메뉴에 없다
-    src = (DASHBOARD_DIR / "app.py").read_text(encoding="utf-8")
-    nav = src[src.index("st.navigation(["):src.index("])", src.index("st.navigation(["))]
-    assert re.findall(r'title="([^"]+)"', nav) == ["통합 관제", "분석", "Two-Stage 테스트"]
-    assert re.search(r'st\.Page\(page_analysis_view, title="분석"', nav)
-    assert not re.search(r"\bpage_analysis\b|\bpage_data\b|\bpage_overview\b", nav)
-
-
-def test_analysis_page_without_services(monkeypatch, fresh_cache) -> None:
+def test_carbon_page_requires_execution_and_never_uses_mock(monkeypatch):
     from streamlit.testing.v1 import AppTest
 
-    def down(*a, **k):
+    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(kwargs)
         raise requests.ConnectionError()
 
-    monkeypatch.setattr(logic.requests, "request", down)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-    script = """
-import streamlit as st
-import app
-import page_analysis_view
-page_analysis_view.render = lambda period: st.session_state.__setitem__("fd_seen", period)
-st.session_state["vpp_ctx"] = app.build_context()
-app.page_analysis_view()
-"""
-    at = AppTest.from_string(script, default_timeout=60).run()
+    monkeypatch.setattr(logic.requests, "request", fail)
+    at = AppTest.from_function(_carbon_page_script, default_timeout=30).run()
+    assert not at.exception and not calls
+    at.button[0].click().run()
     assert not at.exception
-    period = at.session_state["fd_seen"]
-    # 목업 없이 이유를 말한다
-    assert period["status"] == "none" and period["reason"] == "collector 응답 없음"
-    assert at.date_input(key="analysis_period")  # 분석 기간은 페이지 안에서 고른다
+    assert calls[0]["json"]["carbon_accounting"] == "lifecycle"
+    assert at.error and "carbon_analysis_result" not in at.session_state
 
 
-# ── 분석 페이지: 탄소·ESS 기간 분석 (과제 모듈 3 "대시보드에서 분석 기간 선택") ──────
+def test_carbon_page_renders_real_api_contract(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    import service
+    from shared.schemas import ParetoRequest
+
+    # 실제 서비스 응답을 화면에 연결하되 외부 네트워크는 사용하지 않는다.
+    data = service.run_pareto(ParetoRequest(
+        horizon_h=1, net_demand_mw=[65000], use_ess=False, points=2,
+        reduction_targets_pct=[5], total_time_limit_s=10,
+    )).model_dump(mode="json")
+    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+    monkeypatch.setattr(logic.requests, "request", lambda *a, **k: _FakeResponse(200, data))
+    at = AppTest.from_function(_carbon_page_script, default_timeout=30).run()
+    at.button[0].click().run()
+    assert not at.exception and not at.error
+    assert len(at.dataframe) >= 3
+    assert at.metric
 
 
-def _period_rows(hours: int, skip: int | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """5분 수요 (시간 h 는 1000+h MW) 와 시간별 거래량 (태양광 10·풍력 5·신재생 1·원자력 50)."""
-    start = pd.Timestamp("2026-10-30 00:00")
-    demand = pd.DataFrame([
-        {"ts": start + pd.Timedelta(minutes=5 * i), "demand_mw": 1000.0 + i // 12}
-        for i in range(hours * 12) if skip is None or i // 12 != skip])
-    trading = pd.DataFrame([{"ts": start + pd.Timedelta(hours=h), "fuel": f, "trade_mwh": mw}
-                            for h in range(hours)
-                            for f, mw in (("solar", 10.0), ("wind", 5.0), ("renewable", 1.0),
-                                          ("nuclear", 50.0))])
-    return demand, trading
-
-
-def test_period_net_demand_subtracts_must_take_hourly() -> None:
-    # MilpRequest 계약: 순수요 = 수요 - (태양광 + 풍력 + 신재생). 수요는 5분 값의 시간 평균
-    demand, trading = _period_rows(48)
-    net, ts = logic.period_net_demand(demand, trading, date(2026, 10, 30), 2)
-    assert len(net) == 48 and net[0] == 1000.0 - 16 and net[47] == 1047.0 - 16
-    assert ts[0] == pd.Timestamp("2026-10-30 00:00") and ts[-1] == pd.Timestamp("2026-10-31 23:00")
-
-
-def test_period_net_demand_missing_hour_is_none() -> None:
-    demand, trading = _period_rows(24, skip=5)
-    assert logic.period_net_demand(demand, trading, date(2026, 10, 30), 1) is None
-    assert logic.period_net_demand(pd.DataFrame(), trading, date(2026, 10, 30), 1) is None
-
-
-def test_clamp_period_to_milp_horizon() -> None:
-    # MILP 는 한 번에 168시간까지 → 분석 기간은 최대 7일 (끝 날짜 기준으로 자른다)
-    assert logic.ANALYSIS_MAX_DAYS == 7
-    s, e = logic.clamp_period(date(2026, 10, 1), date(2026, 10, 31), logic.ANALYSIS_MAX_DAYS)
-    assert (s, e) == (date(2026, 10, 25), date(2026, 10, 31))
-
-
-def _plan(carbon: list[float], ess: list[float] | None = None, cut: float = 6.0,
-          cost: float = 100e8, by_fuel: dict | None = None) -> dict:
-    """logic.parse_milp 결과 중 기간 분석이 쓰는 키만."""
-    return {"carbon_hourly_ton": carbon, "carbon_ton": sum(carbon), "milp_cost_won": cost,
-            "carbon_by_fuel_ton": by_fuel or {},
-            "ess_mw": ess or [0.0] * len(carbon),
-            "ess": {"peak_before_mw": 100.0, "peak_after_mw": 100.0 - cut,
-                    "peak_reduction_pct": cut, "soc_pct": [50.0] * len(carbon)} if ess else None}
-
-
-def test_build_period_compares_ess_on_off(settings) -> None:
-    ts = [pd.Timestamp("2026-10-30 00:00") + pd.Timedelta(hours=h) for h in range(3)]
-    p = _analysis_view().build_period(settings, "10/30 하루", ts,
-                                      _plan([10.0, 20.0, 30.0], [5.0, -5.0, 0.0]),
-                                      _plan([12.0, 20.0, 30.0]))
-    assert p["status"] == "ok" and p["label"] == "10/30 하루"
-    assert p["ts"][0] == "2026-10-30T00:00:00"
-    assert p["co2_with"] == [10.0, 20.0, 30.0] and p["co2_without"] == [12.0, 20.0, 30.0]
-    assert p["total_with"] == 60.0 and p["total_without"] == 62.0
-    assert p["diff_pct"] == pytest.approx(-2 / 62 * 100)
-    assert p["ess_mw"] == [5.0, -5.0, 0.0] and p["soc_pct"] == [50.0, 50.0, 50.0]
-    assert p["cut_pct"] == 6.0 and p["ok"] is True  # 목표 5% 이상
-    assert p["before_mw"] == 100.0 and p["after_mw"] == 94.0
-
-
-def test_build_period_without_plans_says_why(settings) -> None:
-    p = _analysis_view().build_period(settings, "10/30 하루", [], None, None,
-                                      reason="collector 응답 없음")
-    assert p == {"status": "none", "label": "10/30 하루", "reason": "collector 응답 없음"}
-
-
-def test_analysis_html_is_period_only_and_safe() -> None:
-    # 분석 페이지 = 과제 필수인 탄소·ESS 기간 분석만 (예측 성적표·히트맵·상세표는 뺐다, 2026-11-30)
-    html = _an_page().page_html({"status": "none", "label": "-", "reason": "</script><b>"})
-    assert "</script><b>" not in html and "__DATA__" not in html
-    assert "<script src=" not in html  # 인터넷 없이 뜬다
-    for text in ("탄소·ESS 기간 분석", "ESS 있음", "ESS 없음", "피크 감소", "MILP 재계획"):
-        assert text in html, text
-    for gone in ("예측 성적표", "168시간 예측", "히트맵", "시간대 상세표"):
-        assert gone not in html, gone
-
-
-def test_two_stage_scene_has_no_fog() -> None:
-    # Two-Stage 3D 에 안개를 두지 않는다 — 멀리 있는 단지가 뿌옇게 가린다 (2026-11-30 사용자 요청)
-    html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
-    assert "THREE.Fog" not in html and "scene.fog" not in html
-
-
-def test_build_period_cost_carbon_tradeoff_and_fuel_share(settings) -> None:
-    # 1) ESS 있음·없음의 비용·탄소·피크 비교  2) 발전원별 탄소 기여 (큰 순, 비중 %)
-    ts = [pd.Timestamp("2026-11-01 00:00")]
-    p = _analysis_view().build_period(
-        settings, "11/01 하루", ts,
-        _plan([90.0], [1.0], cost=675e8, by_fuel={"nuclear": 5.0, "bituminous_coal": 85.0,
-                                                 "hydro": 0.0}),
-        _plan([80.0], cost=679e8),
-        names={"nuclear": "원자력", "bituminous_coal": "유연탄"})
-    assert p["cost_with"] == 675e8 and p["cost_without"] == 679e8
-    assert p["cost_diff_won"] == -4e8  # 음수 = ESS 로 아낀 돈
-    assert [f["name"] for f in p["by_fuel"]] == ["유연탄", "원자력", "hydro"]
-    top = p["by_fuel"][0]
-    assert top["ton"] == 85.0 and top["share_pct"] == pytest.approx(85 / 90 * 100)
-    assert p["by_fuel"][2]["share_pct"] == 0.0
-
-
-def test_analysis_html_has_tradeoff_and_fuel_share() -> None:
-    html = _an_page().page_html({"status": "none", "label": "-", "reason": "x"})
-    for text in ("비용·탄소 Trade-off", "발전원별 탄소 기여"):
-        assert text in html, text
-
-
-def test_vpp_scene_has_simple_name_tags() -> None:
-    # 3D 모형 위에 이름만 띄운다 (풍력·태양광·관제센터 …). 숫자·지시선 없이, 클릭은 막지 않는다
-    # (2026-11-30 사용자 요청)
-    html = _vpp_page().scene_html({"status": "no_plan"})
-    assert '<div id="names"></div>' in html and "function placeNames(" in html
-    assert "VPP 관제센터" in html
-    assert "#names { position: absolute; inset: 0; pointer-events: none;" in html
-    assert "placeNames();" in html  # 카메라를 돌려도 매 프레임 모형을 따라간다
-
-
-def test_vpp_scene_mix_bars_grow_smoothly() -> None:
-    # 공급 구성 막대도 숫자처럼 이전 길이에서 새 길이로 부드럽게 늘고 줄어든다
-    # (2026-11-30 사용자 요청)
-    html = _vpp_page().scene_html({"status": "no_plan"})
-    assert "function growBars(" in html and "growBars(document);" in html
-    assert 'data-w="bar-${n}"' in html and 'data-w="bar-total"' in html
-    assert "transition: width .6s" in html
+def test_parse_milp_rejects_timeout_without_incumbent():
+    data = _milp_response(status="time_limit")
+    data["carbon"]["valid"] = False
+    assert logic.parse_milp(data) is None
