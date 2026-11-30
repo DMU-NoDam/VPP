@@ -1,6 +1,6 @@
 """대시보드 공용 UI — 테마 CSS, 차트 스타일, 배지, 단위 표시, 공용 캐시 호출.
 
-app.py(통합 관제)와 page_scenarios.py(시나리오 생성기)가 같이 쓴다.
+app.py(통합 관제·분석 상세·시간대 데이터)가 쓴다.
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ def inject_custom_css() -> None:
             flex-shrink: 0 !important;
         }
 
-        /* 상단 바: 제목 · 부제 (분석 상세 · 시간대 데이터 · 시나리오 생성기) */
+        /* 상단 바: 제목 · 부제 (분석 상세 · 시간대 데이터) */
         .vpp-topbar {
             display: flex; align-items: center; gap: .9rem; flex-wrap: wrap;
             padding-right: 6rem;   /* Streamlit 툴바 자리 */

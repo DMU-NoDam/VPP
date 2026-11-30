@@ -44,7 +44,8 @@ known-first-party = [
   "data_client", "features", "metrics", "pi", "forecast_engine", "router", "schemas",
   "train_lgbm", "train_lstm",
   # dashboard
-  "logic", "ui", "page_scenarios", "page_stochastic_test",
+  "logic", "ui", "page_scenarios", "page_stochastic_test", "page_vpp_view", "vpp_view",
+  "page_analysis_view", "analysis_view",
 ]
 
 [tool.pytest.ini_options]

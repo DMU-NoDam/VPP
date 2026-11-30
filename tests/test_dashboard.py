@@ -4,6 +4,9 @@
 """
 
 import importlib.util
+import json
+import math
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -64,6 +67,12 @@ def test_load_settings_finds_repo_config() -> None:
 )
 def test_meets(settings, key: str, value: float, expected: bool) -> None:
     assert logic.meets(settings, key, value) is expected
+
+
+def test_meets_ignores_float_noise(settings) -> None:
+    # dispatch_api 피크 감소율이 4.999999999999973 처럼 기준과 같은 값을 부동소수 오차로 줄 때
+    assert logic.meets(settings, "ess_peak_cut_pct", 4.999999999999973)
+    assert not logic.meets(settings, "ess_peak_cut_pct", 4.99)
 
 
 def test_target_text(settings) -> None:
@@ -285,6 +294,24 @@ def test_parse_milp_latency_falls_back_to_server_time() -> None:
     assert logic.parse_milp(_milp_response())["latency_s"] == pytest.approx(1.6)
 
 
+@pytest.mark.parametrize(("source", "text"), [
+    ("forecast", "예측 수요"),
+    ("data", "실측 수요 (예측 대신)"),
+    ("request", "지정 수요"),
+])
+def test_parse_milp_reads_demand_source(source: str, text: str) -> None:
+    data = _milp_response()
+    data["demand_source"] = source
+    milp = logic.parse_milp(data)
+    assert milp["demand_source"] == source
+    assert logic.demand_source_text(milp) == text
+
+
+def test_parse_milp_demand_source_defaults_to_data() -> None:
+    # demand_source 가 없던 dispatch_api (2026-11-20 이전) 는 수집 실측으로 풀었다
+    assert logic.parse_milp(_milp_response())["demand_source"] == "data"
+
+
 @pytest.mark.parametrize("status", ["infeasible", "error"])
 def test_parse_milp_without_solution_is_none(status: str) -> None:
     assert logic.parse_milp(_milp_response(status)) is None
@@ -294,6 +321,47 @@ def test_parse_milp_without_baseline_is_none() -> None:
     data = _milp_response()
     data["baseline"] = None
     assert logic.parse_milp(data) is None
+
+
+def test_parse_milp_reads_hourly_plan_fields() -> None:
+    data = _milp_response()
+    for h in data["hours"]:
+        h.update(supply_mw=55_000.0, reserve_pct=10.0, co2_t=31_000.0)
+    data["merit_order"] = [
+        {"rank": 2, "fuel": "lng", "fuel_cost_krw_per_mwh": 150_000.0, "capacity_mw": 20_000.0},
+        {"rank": 1, "fuel": "nuclear", "fuel_cost_krw_per_mwh": 6_500.0, "capacity_mw": 26_050.0},
+    ]
+    milp = logic.parse_milp(data)
+    assert milp["reserve_pct"] == [10.0] * 24 and milp["supply_mw"][0] == 55_000.0
+    assert [m["fuel"] for m in milp["merit"]] == ["nuclear", "lng"]
+    assert milp["ess_soc_pct"] == [50.0] * 24
+
+
+def test_parse_milp_without_hourly_plan_fields_uses_nan() -> None:
+    milp = logic.parse_milp(_milp_response())
+    assert all(math.isnan(v) for v in milp["reserve_pct"])
+
+
+def test_load_unit_specs_reads_repo_generators() -> None:
+    specs = logic.load_unit_specs()
+    assert specs["nuclear_1"] == ("nuclear", 5210.0)
+    assert sum(1 for f, _ in specs.values() if f in ("bituminous_coal", "anthracite")) == 7
+
+
+def _renew_points(value: float) -> dict:
+    return {"points": [{"datetime": f"2026-11-28T{h:02d}:00:00", "predicted": value}
+                       for h in range(3)]}
+
+
+def test_parse_renewables_reads_solar_and_wind() -> None:
+    frame = logic.parse_renewables(
+        {"forecasts": {"solar": _renew_points(100.0), "wind": _renew_points(20.0)}})
+    assert list(frame.columns) == ["ts", "solar_mw", "wind_mw"]
+    assert frame.solar_mw.sum() == 300.0 and frame.wind_mw.sum() == 60.0
+
+
+def test_parse_renewables_without_series_is_empty() -> None:
+    assert logic.parse_renewables({"forecasts": {"demand": {"points": []}}}).empty
 
 
 def test_carbon_tradeoff_compares_like_with_like() -> None:
@@ -521,8 +589,33 @@ def test_sample_period_and_daily_summary(settings) -> None:
 # ── 화면 스모크 ──────────────────────────────────────────────────────────────
 
 
+# 메뉴에서 빠진 예전 통합 관제(2D) 화면. 코드는 남아 있어 단독으로 띄워 검사한다
+_OVERVIEW_SCRIPT = """
+import streamlit as st
+import app
+st.session_state["vpp_overview"] = True
+st.session_state["vpp_ctx"] = app.build_context()
+app.page_overview()
+"""
+
+
+def _overview_app():
+    from streamlit.testing.v1 import AppTest
+    return AppTest.from_string(_OVERVIEW_SCRIPT, default_timeout=60)
+
+
+def test_nav_control_tab_is_3d_view() -> None:
+    """통합 관제 탭 = 3D 화면(첫 화면). 예전 2D 통합 관제·한눈에 보기 이름은 메뉴에 없다."""
+    src = (DASHBOARD_DIR / "app.py").read_text(encoding="utf-8")
+    nav = src[src.index("st.navigation(["):src.index("])", src.index("st.navigation(["))]
+    assert re.search(r'st\.Page\(page_vpp_view, title="통합 관제",[^)]*default=True', nav)
+    assert "page_overview" not in nav and "한눈에 보기" not in nav
+    scene = (DASHBOARD_DIR / "vpp_scene.html").read_text(encoding="utf-8")
+    assert "한눈에 보기" not in scene
+
+
 def test_app_renders_without_services(monkeypatch) -> None:
-    """모든 서비스가 꺼져 있어도 목업으로 한 화면이 끝까지 그려진다."""
+    """모든 서비스가 꺼져 있어도 첫 화면(3D 통합 관제)이 끝까지 그려진다."""
     from streamlit.testing.v1 import AppTest
 
     def down(*a, **k):
@@ -532,6 +625,18 @@ def test_app_renders_without_services(monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
 
     at = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=60).run()
+    assert not at.exception
+
+
+def test_overview_renders_without_services(monkeypatch) -> None:
+    """모든 서비스가 꺼져 있어도 예전 통합 관제 화면이 목업으로 끝까지 그려진다."""
+    def down(*a, **k):
+        raise requests.ConnectionError()
+
+    monkeypatch.setattr(logic.requests, "request", down)
+    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+
+    at = _overview_app().run()
     assert not at.exception
     assert at.selectbox(key="crisis_scenario").options[0] == "없음"
 
@@ -552,8 +657,6 @@ def fresh_cache():
 
 def test_app_renders_with_milp(monkeypatch, fresh_cache) -> None:
     """dispatch_api 만 살아 있으면 최적화 결과·ESS·탄소 패널이 MILP 응답으로 그려진다."""
-    from streamlit.testing.v1 import AppTest
-
     calls: list[dict] = []
 
     def fake(method, url, json=None, params=None, timeout=None):
@@ -568,7 +671,7 @@ def test_app_renders_with_milp(monkeypatch, fresh_cache) -> None:
     monkeypatch.delenv("DISPATCH_URL", raising=False)
     monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
 
-    at = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=60).run()
+    at = _overview_app().run()
     assert not at.exception
     page = "".join(m.value for m in at.markdown)
     assert "급전 계획 09/17 하루 (MILP)" in page  # 제목 줄의 계획 날짜
@@ -583,15 +686,13 @@ def test_app_renders_with_milp(monkeypatch, fresh_cache) -> None:
 
 def test_app_adjust_controls(monkeypatch) -> None:
     """조정 슬라이더 → 비교표 표시, 단위 토글, 되돌리기가 동작한다."""
-    from streamlit.testing.v1 import AppTest
-
     def down(*a, **k):
         raise requests.ConnectionError()
 
     monkeypatch.setattr(logic.requests, "request", down)
     monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
 
-    at = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=60).run()
+    at = _overview_app().run()
     tables_before = len(at.dataframe)
 
     at.slider(key="adj_demand").set_value(115).run()
@@ -612,15 +713,13 @@ def test_app_period_input(monkeypatch) -> None:
     """분석 기간을 7일로 바꿔도 한 화면이 오류 없이 그려진다."""
     from datetime import date, timedelta
 
-    from streamlit.testing.v1 import AppTest
-
     def down(*a, **k):
         raise requests.ConnectionError()
 
     monkeypatch.setattr(logic.requests, "request", down)
     monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
 
-    at = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=60).run()
+    at = _overview_app().run()
     today = date.today()
     at.date_input(key="period").set_value((today - timedelta(days=6), today)).run()
     assert not at.exception
@@ -651,163 +750,108 @@ app.{page}()
     assert len(at.dataframe) >= 1
 
 
-def test_menu_hides_merged_pages(monkeypatch) -> None:
-    """시간대 데이터·시나리오 생성기는 다른 페이지로 합쳐 메뉴에서 뺀다."""
-    from types import SimpleNamespace
-
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-    import app
-
-    paths = ["", "analysis", "data", "scenarios", "stochastic-test"]
-    shown = app._menu([SimpleNamespace(url_path=p) for p in paths])
-    assert [p.url_path for p in shown] == ["", "analysis", "stochastic-test"]
+# ── Two-Stage · VSS 페이지 (발전원 조합 3D) ──────────────────────────────────
 
 
-def test_app_menu_runs_without_merged_pages(monkeypatch) -> None:
-    """메뉴를 거른 뒤에도 전체 앱(st.navigation)이 오류 없이 뜬다."""
-    from streamlit.testing.v1 import AppTest
+def _mix_data() -> dict:
+    """scripts/measure_vss_mix.py 결과 모양의 작은 가짜 데이터 (24시간, 조합 3개)."""
+    hours = 24
+    solar = [500.0 if 7 <= h < 19 else 0.0 for h in range(hours)]
 
-    def down(*a, **k):
-        raise requests.ConnectionError()
+    def plan(**mw):
+        return {g: {"units": 2 if g in mw else 0, "on": [2 if g in mw else 0] * hours,
+                    "mw": [mw.get(g, 0.0)] * hours} for g in ("원자력", "석탄", "LNG", "수력")}
 
-    monkeypatch.setattr(logic.requests, "request", down)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+    def row(combo, vss, rp, short=False, shed=0.0, **mw):
+        return {"combo": list(combo), "capacity_mw": 60_000.0, "short": short,
+                "status": "optimal", "vss_pct": vss, "bound_pct": vss + 1, "shed_mwh": shed,
+                "rp_won": rp, "eev_won": rp * 1.05, "ws_won": rp * 0.99, "plan": plan(**mw),
+                "scenarios": [{"id": "D-02", "probability": 0.5, "total_won": rp, "shed_mwh": 0.0},
+                              {"id": "D+02", "probability": 0.5, "total_won": rp,
+                               "shed_mwh": shed}]}
 
-    at = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=60).run()
-    assert not at.exception
-
-
-# ── 시나리오 생성기 페이지 ───────────────────────────────────────────────────
-
-
-def _scenario_page_script() -> None:
-    """AppTest 가 실행할 스크립트: 시나리오 페이지만 단독으로 띄운다."""
-    import page_scenarios
-    import ui
-
-    ui.inject_custom_css()
-    page_scenarios.render()
-
-
-def _fake_dispatch(monkeypatch):
-    """requests 를 가로채 dispatch_api 대신 생성기를 직접 불러 응답한다."""
-    sys.path.insert(0, str(DASHBOARD_DIR.parent / "dispatch_api"))
-    import scenarios
-    from shared.schemas import ScenarioRequest
-
-    calls = []
-
-    class Resp:
-        status_code = 200
-
-        def __init__(self, body):
-            self._body = body
-
-        def json(self):
-            return self._body
-
-    def fake(method, url, json=None, **kwargs):
-        calls.append(json)
-        body = scenarios.generate(ScenarioRequest(**json)).model_dump(mode="json")
-        return Resp(body)
-
-    monkeypatch.setattr(logic.requests, "request", fake)
-    return calls
-
-
-def test_scenario_page_renders_and_regenerates(monkeypatch) -> None:
-    from streamlit.testing.v1 import AppTest
-
-    calls = _fake_dispatch(monkeypatch)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-
-    at = AppTest.from_function(_scenario_page_script, default_timeout=60).run()
-    assert not at.exception
-    assert calls[-1]["n_scenarios"] == 10
-    assert any("생성 결과" in m.value for m in at.markdown)
-
-    at.radio(key="scn_var").set_value("태양광").run()
-    assert not at.exception
-
-    at.sidebar.slider[0].set_value(12)            # 시나리오 수 (폼 안이라 제출 전엔 반영 안 됨)
-    next(b for b in at.button if b.label == "시나리오 생성").click().run()
-    assert not at.exception
-    assert calls[-1]["n_scenarios"] == 12
-
-    next(b for b in at.button if b.label == "기본 조건으로").click().run()
-    assert at.session_state.scn_params["n_scenarios"] == 10
-
-
-def test_scenario_visible_picker(monkeypatch) -> None:
-    """시나리오 경로 그래프에 그릴 시나리오를 고를 수 있다 (기본 전체)."""
-    from streamlit.testing.v1 import AppTest
-
-    _fake_dispatch(monkeypatch)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-
-    def shown() -> str:
-        return next(c.value for c in at.caption if "개 표시" in c.value)
-
-    at = AppTest.from_function(_scenario_page_script, default_timeout=60).run()
-    assert "10/10개 표시" in shown()
-
-    next(b for b in at.button if b.label == "모두 숨기기").click().run()
-    assert not at.exception
-    assert "0/10개 표시" in shown()
-    assert at.session_state.scn_visible_10 == []
-
-    at.session_state.scn_visible_10 = ["S02", "S05"]
-    at.run()
-    assert "2/10개 표시" in shown()
-    assert "S01 는 숨김" in shown()  # 표에서 선택된 기본값 S01 이 숨겨졌음을 알린다
-
-    next(b for b in at.button if b.label == "전체 표시").click().run()
-    assert "10/10개 표시" in shown()
-
-
-def test_scenario_page_shows_error_when_dispatch_down(monkeypatch) -> None:
-    import streamlit as st
-    from streamlit.testing.v1 import AppTest
-
-    st.cache_data.clear()  # 앞 테스트가 캐시한 성공 응답을 지운다
-
-    def down(*a, **k):
-        raise requests.ConnectionError()
-
-    monkeypatch.setattr(logic.requests, "request", down)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-
-    at = AppTest.from_function(_scenario_page_script, default_timeout=60).run()
-    assert not at.exception
-    assert at.error and "dispatch_api" in at.error[0].value
-
-    # 서비스가 살아나면 캐시된 실패 없이 바로 결과가 나온다
-    calls = _fake_dispatch(monkeypatch)
-    at.run()
-    assert not at.error and calls
-
-
-def test_scenario_page_helpers() -> None:
-    sys.path.insert(0, str(DASHBOARD_DIR))
-    import page_scenarios
-
-    data = {
-        "scenarios": [{"scenario_id": "S01", "label": "고수요", "probability": 1.0,
-                       "peak_net_load_mw": 5.0, "demand_dev_pct": 2.0, "solar_dev_pct": 0.0,
-                       "wind_dev_pct": 0.0, "demand_mw": [10.0, 9.0], "solar_mw": [1.0, 0.0],
-                       "wind_mw": [2.0, 2.0]}],
+    return {
+        "plan_day": "2026-10-28", "start": "2026-10-28T00:00:00+09:00",
+        "base_issued_at": "2026-10-27T11:00:00+09:00",
+        "base": {"demand_mw": [50_000.0] * hours, "solar_mw": solar, "wind_mw": [300.0] * hours},
+        "scenarios": [{"id": "D-02", "probability": 0.5, "demand_mw": [49_000.0] * hours},
+                      {"id": "D+02", "probability": 0.5, "demand_mw": [51_000.0] * hours}],
+        "rows": [
+            row(("원자력", "석탄", "LNG", "수력"), 5.0, 1.0e11, 원자력=20_000.0, LNG=29_000.0),
+            row(("원자력", "LNG"), 8.0, 1.1e11, 원자력=20_000.0, LNG=29_000.0),
+            row(("석탄", "LNG"), 4.0, 1.2e11, 석탄=20_000.0, LNG=29_000.0),
+            row(("수력",), 90.0, 9.9e11, short=True, shed=1e5, 수력=1_800.0),
+        ],
     }
-    assert page_scenarios.series(data["scenarios"][0], "net") == [7.0, 7.0]
-    long = page_scenarios.long_table(data)
-    assert list(long["net_load_mw"]) == [7.0, 7.0] and len(long) == 2
-    assert page_scenarios.scenario_frame(data).loc[0, "라벨"] == "고수요"
 
 
-# ── Two-Stage · VSS 페이지 (시나리오 생성 포함) ──────────────────────────────
+def _vss_mix():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import vss_mix
+
+    return vss_mix
 
 
-def _stochastic_page_script() -> None:
-    """AppTest 가 실행할 스크립트: Two-Stage · VSS 페이지만 단독으로 띄운다."""
+def test_vss_mix_rows_and_scenario_options() -> None:
+    mix = _vss_mix()
+    data = _mix_data()
+    assert mix.baseline(data)["vss_pct"] == 5.0
+    assert mix.find_row(data, ["LNG", "원자력"])["vss_pct"] == 8.0
+    assert mix.find_row(data, []) is None
+    assert mix.scenario_options(data) == ["-2%", "평균", "+2%"]
+    assert mix.scenario_demand(data, "평균")[0] == 50_000.0
+    assert mix.scenario_demand(data, "+2%")[0] == 51_000.0
+
+
+def test_vss_mix_block_supply_day_and_night() -> None:
+    mix = _vss_mix()
+    data = _mix_data()
+    row = mix.baseline(data)
+    day, night = mix.block_supply(data, row, mix.DAY), mix.block_supply(data, row, mix.NIGHT)
+    assert day["태양광"] == pytest.approx(500.0) and night["태양광"] == 0.0
+    assert day["원자력"] == pytest.approx(20_000.0) and day["석탄"] == 0.0
+    assert len(mix.hours(mix.DAY)) + len(mix.hours(mix.NIGHT)) == 24
+
+
+def test_vss_mix_view_model_orders_combos_and_packs_supply() -> None:
+    mix = _vss_mix()
+    vm = mix.view_model(_mix_data())
+    # 정상 조합은 VSS 큰 순, 공급 부족은 뒤로
+    assert [c["key"] for c in vm["combos"]] == [
+        "원자력 + LNG", "원자력 + 석탄 + LNG + 수력", "석탄 + LNG", "수력"]
+    nuc_lng = vm["combos"][0]
+    assert nuc_lng["delta"] == pytest.approx(3.0)
+    assert nuc_lng["cost_delta_eok"] == pytest.approx(100.0)
+    night = nuc_lng["supply"][mix.NIGHT]
+    assert night["원자력"] == {"mw": pytest.approx(20_000.0), "on": 2, "units": 2}
+    assert night["석탄"]["on"] == 0 and night["태양광"]["on"] == 0  # 밤에는 해가 없다
+    assert nuc_lng["supply"][mix.DAY]["태양광"]["on"] == 1
+    assert vm["combos"][-1]["status"] == "공급 부족"
+    assert vm["combos"][-1]["scen"]["+2%"]["shed_mwh"] == pytest.approx(1e5)
+    assert vm["scenarios"] == ["-2%", "평균", "+2%"]
+    assert vm["demand"][mix.DAY]["+2%"] == pytest.approx(51_000.0)
+    # 최대 순수요 = 높은 수요 시나리오 - 밤(태양광 0)의 풍력
+    assert vm["peak_net_mw"] == pytest.approx(51_000.0 - 300.0)
+    # 3D 물결선: 시나리오마다 24시간 수요 곡선
+    assert len(vm["hourly"]["demand"]["+2%"]) == 24
+    assert vm["hourly"]["demand"]["평균"][0] == pytest.approx(50_000.0)
+    assert vm["capacity_mw"] == {}  # 설비용량이 없는 옛 결과 파일
+    data = dict(_mix_data(), group_capacity_mw={"원자력": 20_840.0, "태양광": 12_000.0})
+    assert mix.view_model(data)["capacity_mw"]["태양광"] == pytest.approx(12_000.0)
+
+
+def test_vss_mix_comparison_and_extremes() -> None:
+    mix = _vss_mix()
+    frame = mix.comparison_frame(_mix_data())
+    assert list(frame["상태"]) == ["정상", "정상", "정상", "공급 부족"]
+    assert frame.loc[1, "기준 대비(%p)"] == pytest.approx(3.0)
+    assert frame.loc[2, "비용 차이(억원)"] == pytest.approx(200.0)
+    up, down = mix.extremes(frame)
+    assert up["조합"] == "원자력 + LNG" and down["조합"] == "석탄 + LNG"  # 공급 부족은 빠진다
+
+
+def _two_stage_page_script() -> None:
+    """AppTest 가 실행할 스크립트: Two-Stage 페이지만 단독으로 띄운다."""
     import page_stochastic_test
     import ui
 
@@ -815,158 +859,532 @@ def _stochastic_page_script() -> None:
     page_stochastic_test.render()
 
 
-def _stochastic_body(req: dict, status: str = "optimal", rp: float = 9.5e10) -> dict:
-    """StochasticResponse 모양의 가짜 응답 (솔버를 돌리지 않는다)."""
-    eev = 1.0e11
-    cost = {"fuel_won": rp * 0.9, "startup_won": rp * 0.04, "recourse_won": rp * 0.06,
-            "shed_won": 0.0, "total_won": rp}
-    ws = rp * 0.99 if req.get("compute_ws") else None
-    return {
-        "status": status, "solve_time_s": 12.3, "start": req["start"],
-        "horizon_h": 2, "n_scenarios": len(req["scenarios"]),
-        "first_stage": [
-            {"timestamp": f"2026-09-22T0{t}:00:00", "unit_id": uid, "on": on, "p_mw": 100.0}
-            for uid, on in (("nuclear_1", True), ("lng_1", False)) for t in range(2)
-        ],
-        "expected_cost": cost, "expected_hours": [],
-        "scenarios": [
-            {"scenario_id": sc["scenario_id"], "probability": sc["probability"], "cost": cost,
-             "shed_mwh": 0.0, "rt_adjust_mwh": 120.0, "hours": None}
-            for sc in req["scenarios"]
-        ],
-        "vss": {"rp_won": rp, "ev_won": 9.0e10, "eev_won": eev, "vss_won": eev - rp,
-                "vss_pct": (eev - rp) / eev * 100, "ws_won": ws,
-                "evpi_won": None if ws is None else rp - ws, "target_met": True},
-    }
-
-
-def _fake_dispatch_with_stochastic(monkeypatch):
-    """/scenarios 는 생성기를 직접 부르고, /dispatch/stochastic 은 가짜 응답을 준다."""
-    sys.path.insert(0, str(DASHBOARD_DIR.parent / "dispatch_api"))
-    import scenarios
-    from shared.schemas import ScenarioRequest
-
-    calls = []
-
-    class Resp:
-        status_code = 200
-
-        def __init__(self, body):
-            self._body = body
-
-        def json(self):
-            return self._body
-
-    def fake(method, url, json=None, **kwargs):
-        calls.append((url, json, kwargs.get("timeout")))
-        if url.endswith("/dispatch/stochastic"):
-            return Resp(_stochastic_body(json))
-        return Resp(scenarios.generate(ScenarioRequest(**json)).model_dump(mode="json"))
-
-    monkeypatch.setattr(logic.requests, "request", fake)
-    return calls
-
-
-def test_stochastic_page_waits_then_runs(monkeypatch) -> None:
+def test_two_stage_page_renders(monkeypatch) -> None:
     import streamlit as st
     from streamlit.testing.v1 import AppTest
 
-    st.cache_data.clear()  # 앞 테스트가 캐시한 시나리오 응답이 있으면 호출이 잡히지 않는다
-    calls = _fake_dispatch_with_stochastic(monkeypatch)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-
-    def stochastic_calls() -> list:
-        return [c for c in calls if c[0].endswith("/dispatch/stochastic")]
-
-    at = AppTest.from_function(_stochastic_page_script, default_timeout=60).run()
-    assert not at.exception
-    # 시나리오는 바로 만들어 보여 주고, Two-Stage 는 '실행'을 누르기 전에는 호출하지 않는다
-    assert calls and not stochastic_calls() and at.info
-    assert any("생성 결과" in m.value for m in at.markdown)
-
-    next(b for b in at.button if b.label == "실행").click().run()
-    assert not at.exception
-    url, body, timeout = stochastic_calls()[-1]
-    # 기본값은 제한 없음: solver 에 null 을 보내고 HTTP 응답도 끝까지 기다린다
-    assert len(body["scenarios"]) == 10 and body["solver"]["time_limit_s"] is None
-    assert timeout is None
-    assert any("VSS 목표 달성" in m.value for m in at.markdown)
-    assert len(at.session_state.sto_history) == 1
-
-    # 시나리오 조건만 바꾸면 다시 '실행'을 누를 때까지 풀지 않는다
-    at.sidebar.slider[0].set_value(12)            # 시나리오 수 (생성 조건 폼)
-    next(b for b in at.button if b.label == "시나리오 생성").click().run()
-    assert not at.exception
-    assert len(stochastic_calls()) == 1
-    assert any("시나리오 조건이 바뀌었다" in i.value for i in at.info)
-    next(b for b in at.button if b.label == "실행").click().run()
-    assert len(stochastic_calls()[-1][1]["scenarios"]) == 12
-
-    next(b for b in at.button if b.label == "이력 지우기").click().run()
-    assert not at.exception
-
-
-def test_stochastic_page_shows_error_when_dispatch_down(monkeypatch) -> None:
-    import streamlit as st
-    from streamlit.testing.v1 import AppTest
-
+    mix = _vss_mix()
     st.cache_data.clear()
-
-    def down(*a, **k):
-        raise requests.ConnectionError()
-
-    monkeypatch.setattr(logic.requests, "request", down)
-    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
-
-    at = AppTest.from_function(_stochastic_page_script, default_timeout=60)
-    at.session_state.sto_params = {"seed": 1, "n_scenarios": 10, "time_limit_s": 10,
-                                   "mip_gap_pct": 0.5, "compute_ws": False}
-    at.run()
+    monkeypatch.setattr(mix, "load", lambda path=None: _mix_data())
+    at = AppTest.from_function(_two_stage_page_script, default_timeout=30).run()
     assert not at.exception
-    assert at.error and "dispatch_api" in at.error[0].value
+    # 아이콘 붙은 expander 를 Streamlit 1.67 전 AppTest 는 status 로 분류한다
+    labels = [e.label for e in list(at.expander) + list(at.status)]
+    assert not at.warning and "발전원 조합 15개 비교표" in labels
 
 
-def test_stochastic_page_helpers() -> None:
+def test_two_stage_page_without_result_warns(monkeypatch) -> None:
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    mix = _vss_mix()
+    st.cache_data.clear()
+    monkeypatch.setattr(mix, "load", lambda path=None: None)
+    at = AppTest.from_function(_two_stage_page_script, default_timeout=30).run()
+    assert not at.exception
+    assert at.warning and "vss_mix.json" in at.warning[0].value
+
+
+def test_two_stage_scene_html_cannot_close_script_tag() -> None:
     sys.path.insert(0, str(DASHBOARD_DIR))
     import page_stochastic_test as page
 
-    req = {"start": "2026-09-22T00:00:00", "compute_ws": True,
-           "scenarios": [{"scenario_id": "S01", "probability": 1.0}]}
-    scn = {"seed": 42, "n_scenarios": 10}
-    assert not page.stale_scenarios({**scn, "mip_gap_pct": 0.5}, scn)
-    assert page.stale_scenarios({**scn, "n_scenarios": 12}, scn)
-    assert page.stale_scenarios({"mip_gap_pct": 0.5}, scn)  # 시나리오 조건 없이 저장된 옛 값
-    good = page.summarize(_stochastic_body(req), mip_gap=0.005)
-    assert good["vss_pct"] == pytest.approx(5.0) and good["order_ok"] and good["significant"]
-    assert good["evpi_won"] == pytest.approx(9.5e10 * 0.01)
-    assert page.verdict(good, 3.0)[1] == "ok"
-    assert page.verdict(good, 6.0)[1] == "critical"
+    html = page.scene_html({"title": "</script><b>"})
+    assert "</script><b>" not in html and r"<\/script>" in html
 
-    # RP 가 덜 풀려 EEV 보다 비싸면 VSS 가 음수 — 판정을 보류한다
-    stuck = page.summarize(_stochastic_body(req, status="time_limit", rp=1.09e11), 0.005)
-    assert stuck["vss_pct"] < 0 and not stuck["order_ok"]
-    assert page.verdict(stuck, 3.0) == ("판정 보류 — 미수렴 (time_limit)", "warn")
-    broken = page.summarize(_stochastic_body(req, rp=1.09e11), 0.005)
-    assert page.verdict(broken, 3.0)[1] == "critical"
-    # 수렴했어도 gap x EEV 보다 작은 VSS 는 솔버 오차와 구분되지 않는다
-    tiny = page.summarize(_stochastic_body(req, rp=0.998e11), 0.005)
-    assert tiny["order_ok"] and not tiny["significant"]
-    assert page.verdict(tiny, 3.0)[1] == "warn"
 
-    body = _stochastic_body(req)
-    assert list(page.problem_frame(good)["문제"]) == ["WS", "RP", "EEV", "EV"]
-    assert page.breakdown_frame(body)["비중(%)"].sum() == pytest.approx(100.0)
-    assert page.scenario_frame(body, {"S01": "고수요"}).loc[0, "라벨"] == "고수요"
-    # 표시용 표는 원 → 억원. 원본 표는 그대로 둔다
-    problems = page.problem_frame(good)
-    shown = page.eok_table(problems)
-    assert list(shown.columns) == ["문제", "비용(억원)", "RP 대비(억원)", "의미"]
-    assert shown.loc[1, "비용(억원)"] == pytest.approx(problems.loc[1, "비용(원)"] / 1e8)
-    assert "비용(원)" in problems.columns
-    matrix = page.commitment_matrix(body)
-    assert list(matrix.index) == ["nuclear_1", "lng_1"]
-    assert matrix.loc["nuclear_1", 1] == 100.0 and matrix.loc["lng_1", 0] == 0.0
-    assert page.request_timeout(10, 10, True) == 10 * 13 + 60
+def test_two_stage_scene_html_needs_no_internet() -> None:
+    # 발표장처럼 인터넷이 없어도 3D 가 떠야 한다: three.js 를 CDN 이 아니라 HTML 안에 넣는다
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import page_stochastic_test as page
+
+    html = page.scene_html({})
+    assert "<script src=" not in html
+    assert "THREE.OrbitControls" in html and "REVISION" in html
+
+
+# ── 한눈에 보기 (3D 전력망) ──────────────────────────────────────────────────
+
+
+def _vpp_view():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import vpp_view
+    return vpp_view
+
+
+@pytest.mark.parametrize(("sc", "demand", "cap", "load"), [
+    # 순수요 50,000 · ESS 방전 2,000 → 발전기 부하 48,000 · 예비율 10% → 가용 52,800
+    # 태양광 8,000 · 풍력 2,000 (총수요 60,000)
+    (logic.CrisisScenario("폭염", demand_mult=1.15), 59_000, 52_800, 57_000),
+    (logic.CrisisScenario("탈락", capacity_delta_mw=-1400), 50_000, 51_400, 48_000),
+    (logic.CrisisScenario("램프", solar_mult=0.5), 54_000, 52_800, 52_000),
+])
+def test_plan_crisis_uses_generator_load(sc, demand, cap, load) -> None:
+    # dispatch_api 의 예비율 분모는 발전기 부하(순수요 - 차단 - ESS 순출력)다 (models.reserve_pct)
+    got = _vpp_view().plan_crisis(50_000.0, 48_000.0, 10.0, 8_000.0, 2_000.0, sc)
+    assert got["demand_mw"] == pytest.approx(demand) and got["cap_mw"] == pytest.approx(cap)
+    assert got["reserve_pct"] == pytest.approx((cap - load) / load * 100)
+
+
+def test_plan_crisis_without_load_has_no_reserve() -> None:
+    got = _vpp_view().plan_crisis(0.0, 0.0, 10.0, 0.0, 0.0, logic.CrisisScenario("탈락"))
+    assert got["reserve_pct"] is None
+
+
+def _plan_milp() -> dict:
+    data = _milp_response()
+    for h in data["hours"]:
+        h.update(supply_mw=55_000.0, reserve_pct=6.0, co2_t=31_000.0)
+    data["units"].append({"timestamp": "2026-09-17T00:00:00+09:00", "unit_id": "ghost_9",
+                          "on": True, "p_mw": 1.0})
+    return logic.parse_milp(data)
+
+
+def test_build_view_groups_units_and_levels(settings) -> None:
+    specs = {"nuclear_1": ("nuclear", 30_000.0), "nuclear_2": ("nuclear", 5_000.0),
+             "lng_1": ("lng", 25_000.0)}
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(columns=["ts", "solar_mw", "wind_mw"]),
+                                  specs, settings, smp=128.0, now_hour=30)
+    assert view["status"] == "ok" and view["plan_day"] == "09/17" and len(view["hours"]) == 24
+    assert view["now_hour"] == 23
+    nuc = next(g for g in view["groups"] if g["code"] == "nuclear")
+    assert nuc["units_total"] == 2 and nuc["on"][5] == 1 and nuc["mw"][5] == 30_000.0
+    assert nuc["capacity_mw"] == 35_000.0  # 배터리 막대 = 출력 / 설비용량
+    assert view["renew_capacity_mw"] == {"solar": 12_000.0, "wind": 3_500.0}
+    assert view["ess_power_mw"] == settings.ess.power_mw
+    assert view["hours"][0]["level"] == "warn"  # 6% < 7%
+    # 0시 ESS 충전 500 → 발전기 부하 50,500 → 공급 능력 = 부하 x 1.06
+    assert view["hours"][0]["cap_mw"] == pytest.approx(50_500 * 1.06)
+    assert view["renewables"] is False and view["hours"][0]["solar_mw"] is None
+    crisis = view["hours"][0]["crisis"][0]
+    assert {"demand_mw", "cap_mw", "reserve_pct", "level"} <= set(crisis)
+    assert len(view["hours"][0]["crisis"]) == len(settings.crisis)
+    assert view["merit"][0]["cost_krw_per_mwh"] == 0.0
+
+
+def test_build_view_uses_overlapping_renewables(settings) -> None:
+    ts = pd.date_range("2026-09-17", periods=24, freq="h")
+    renew = pd.DataFrame({"ts": ts, "solar_mw": 8_000.0, "wind_mw": 2_000.0})
+    view = _vpp_view().build_view(_plan_milp(), renew, {}, settings, smp=None, now_hour=0)
+    assert view["renewables"] is True and view["hours"][12]["solar_mw"] == 8_000.0
+
+
+def test_build_view_marks_hours_without_forecast(settings) -> None:
+    # 예측이 계획일 앞 12시간만 덮으면 나머지 시각은 0 이 아니라 "예측 없음"(None)
+    ts = pd.date_range("2026-09-17", periods=12, freq="h")
+    renew = pd.DataFrame({"ts": ts, "solar_mw": 8_000.0, "wind_mw": 2_000.0})
+    view = _vpp_view().build_view(_plan_milp(), renew, {}, settings, smp=None, now_hour=0)
+    assert view["hours"][11]["solar_mw"] == 8_000.0
+    assert view["hours"][12]["solar_mw"] is None and view["hours"][12]["wind_mw"] is None
+
+
+def test_build_view_ignores_missing_smp_text(settings) -> None:
+    # collector 는 결측을 문자열 "None" 으로 줄 수 있다 (collector/domain.py)
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp="None",
+                                  now_hour=0)
+    assert view["smp"] is None
+
+
+def test_build_view_follows_short_horizon_and_hides_nan(settings) -> None:
+    view = _vpp_view().build_view(logic.parse_milp(_milp_response(hours=6)), pd.DataFrame(),
+                                  {}, settings, smp=None, now_hour=14)
+    assert len(view["hours"]) == 6 and view["now_hour"] == 5
+    assert view["hours"][0]["reserve_pct"] is None  # 응답에 없던 값은 null (JSON 에 NaN 금지)
+    assert view["hours"][0]["level"] == "none"
+    json.dumps(view, allow_nan=False)
+
+
+def test_build_view_adds_required_panels(settings) -> None:
+    # 과제 원문 10번·모듈 3: 실시간 수급(실측) · 최적화 결과 · ESS 충방전 + 피크 감소
+    peak = logic.parse_milp(_milp_response())  # peak_shaving 계획 (fixture 는 피크 5% 감소)
+    realtime = {"ts": pd.Timestamp("2026-11-27 10:05"), "demand_mw": 60_000.0,
+                "supply_mw": 63_600.0, "reserve_pct": 6.0}
+    vss = {"vss_pct": 3.5, "n_scenarios": 10, "seed": 42}
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0,
+                                  realtime=realtime, peak=peak, vss=vss)
+    rt = view["realtime"]
+    assert rt["time"] == "11/27 10:05" and rt["level"] == "warn" and rt["supply_mw"] == 63_600.0
+    opt = view["optimization"]
+    assert opt["saving_pct"] == pytest.approx(3.7) and opt["saving_ok"] is False  # 기준 10% 이상
+    assert opt["latency_ok"] is True and opt["vss_pct"] == 3.5 and opt["vss_ok"] is True
+    assert opt["constraints"] == [{"name": "수급 균형", "ok": True},
+                                  {"name": "예비율", "ok": False}]
+    ess = view["ess_plan"]
+    assert ess["cut_pct"] == 5.0 and ess["ok"] is True and len(ess["ess_mw"]) == 24
+    assert ess["soc_pct"] == [50.0] * 24
+    assert view["targets"]["milp_saving_pct"] == 10.0
+    json.dumps(view, allow_nan=False)
+
+
+def test_build_view_required_panels_missing_are_none(settings) -> None:
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0)
+    assert view["realtime"] is None and view["ess_plan"] is None
+    assert view["optimization"]["vss_pct"] is None
+
+
+def test_build_view_describes_crisis_effects(settings) -> None:
+    # 3D 연출은 이름이 아니라 시나리오 값으로 고른다: 수요↑ = 폭염, 용량↓ = 탈락, 태양광↓ = 램프다운
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0)
+    kinds = [c["kind"] for c in view["crisis_effects"]]
+    assert kinds == ["heat", "outage", "ramp"]
+    assert view["crisis_effects"][1]["capacity_delta_mw"] == -1400.0
+    assert view["crisis_effects"][2]["solar_mult"] == 0.5
+    no_plan = _vpp_view().build_view(None, pd.DataFrame(), {}, settings, smp=None, now_hour=0)
+    assert [c["kind"] for c in no_plan["crisis_effects"]] == kinds
+
+
+def test_build_view_default_trip_is_largest_running_group(settings) -> None:
+    # 발전소 탈락의 기본 대상 = 그 시각 출력이 가장 큰 가동 중 발전원 (과제는 1,400MW 만 정한다)
+    specs = {"nuclear_1": ("nuclear", 30_000.0), "lng_1": ("lng", 25_000.0)}
+    data = _milp_response()
+    for u in data["units"]:  # 5시에는 LNG 가 원자력보다 크게, 9시에는 둘 다 정지
+        if u["timestamp"].startswith("2026-09-17T05") and u["unit_id"] == "lng_1":
+            u["p_mw"] = 40_000.0
+        if u["timestamp"].startswith("2026-09-17T09"):
+            u["on"], u["p_mw"] = False, 0.0
+    view = _vpp_view().build_view(logic.parse_milp(data), pd.DataFrame(), specs, settings,
+                                  smp=None, now_hour=0)
+    assert view["hours"][0]["trip_default"] == "nuclear"
+    assert view["hours"][5]["trip_default"] == "lng"
+    assert view["hours"][9]["trip_default"] is None
+
+
+def test_supply_trend_thins_to_step() -> None:
+    rows = [{"ts": f"2026-11-30 10:{m:02d}:00", "demand_mw": 60_000.0, "supply_mw": 66_000.0 + m}
+            for m in range(0, 60, 5)]
+    # collector /data 응답 모양
+    trend = logic.supply_trend(logic.ApiResult(data={"rows": rows}), step_min=10)
+    assert [p["time"] for p in trend] == ["10:00", "10:10", "10:20", "10:30", "10:40", "10:50"]
+    assert trend[0]["reserve_pct"] == pytest.approx(10.0)
+    assert logic.supply_trend(logic.ApiResult(data={"rows": []})) == []
+
+
+def test_build_view_crisis_has_load_for_formula(settings) -> None:
+    # 계산식 (공급 능력′ − 발전기 부하′) ÷ 발전기 부하′ 가 화면 % 와 같아야 한다 (0시: ESS 충전 500)
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0)
+    h0 = view["hours"][0]
+    assert h0["load_mw"] == pytest.approx(50_500.0)
+    for c in h0["crisis"]:
+        assert (c["cap_mw"] - c["load_mw"]) / c["load_mw"] * 100 == pytest.approx(c["reserve_pct"])
+
+
+def test_build_view_fuel_mw_and_marginal(settings) -> None:
+    specs = {"nuclear_1": ("nuclear", 30_000.0), "lng_1": ("lng", 25_000.0)}
+    data = _milp_response()
+    data["merit_order"] = [{"rank": 1, "fuel": "nuclear"}, {"rank": 2, "fuel": "lng"}]
+    for u in data["units"]:  # 7시에는 LNG 정지 → 한계 발전원 = 원자력
+        if u["timestamp"].startswith("2026-09-17T07") and u["unit_id"] == "lng_1":
+            u["on"], u["p_mw"] = False, 0.0
+    view = _vpp_view().build_view(logic.parse_milp(data), pd.DataFrame(), specs, settings,
+                                  smp=None, now_hour=0, co2={"lng": 0.4})
+    assert view["fuel_mw"]["lng"][5] == 20_000.0 and view["fuel_mw"]["lng"][7] == 0.0
+    assert view["hours"][5]["marginal"] == "lng" and view["hours"][7]["marginal"] == "nuclear"
+    assert [m["fuel"] for m in view["merit"]] == ["renew", "nuclear", "lng"]
+    assert view["co2_factor"] == {"lng": 0.4}
+
+
+def test_build_view_realtime_trend_and_vss_parts(settings) -> None:
+    rt = {"ts": pd.Timestamp("2026-11-30 10:00"), "demand_mw": 60_000.0, "supply_mw": 66_000.0,
+          "reserve_pct": 10.0}
+    trend = [{"time": "09:50", "reserve_pct": 9.5}]
+    vss = {"vss_pct": 3.5, "n_scenarios": 10, "eev_won": 100.0, "rp_won": 96.5}
+    view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0,
+                                  realtime=rt, trend=trend, vss=vss)
+    assert view["realtime"]["trend"] == trend
+    assert view["optimization"]["eev_won"] == 100.0 and view["optimization"]["rp_won"] == 96.5
+    plain = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None,
+                                   now_hour=0)
+    assert plain["optimization"]["eev_won"] is None and plain["co2_factor"] == {}
+    json.dumps(view, allow_nan=False)
+
+
+def test_build_view_without_plan(settings) -> None:
+    view = _vpp_view().build_view(None, pd.DataFrame(), {}, settings, smp=None, now_hour=3)
+    assert view["status"] == "no_plan" and "hours" not in view
+
+
+def _vpp_page():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import page_vpp_view
+    return page_vpp_view
+
+
+def test_vpp_scene_html_cannot_close_script_tag() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan", "demand_source": "</script><b>"})
+    assert "</script><b>" not in html and r"<\/script>" in html
+
+
+def test_vpp_scene_html_needs_no_internet() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "<script src=" not in html and "THREE.OrbitControls" in html
+    assert "__DATA__" not in html
+
+
+def test_vpp_scene_has_stage_and_popups() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "WebGLRenderer" in html and "vppHooks.push" in html
+    for text in ("예측 없음", "해 없음"):
+        assert text in html
+
+
+@pytest.mark.parametrize(("milp", "status"), [(False, "no_plan"), (True, "ok")])
+def test_vpp_view_page(monkeypatch, fresh_cache, milp, status) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def fake(method, url, json=None, params=None, timeout=None):
+        if milp and url.endswith(":8002/health"):
+            return _FakeResponse(200, {"status": "ok"})
+        if milp and url.endswith("/dispatch/milp"):
+            return _FakeResponse(200, _milp_response())
+        raise requests.ConnectionError()
+
+    monkeypatch.setattr(logic.requests, "request", fake)
+    monkeypatch.delenv("DISPATCH_URL", raising=False)
+    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+    script = """
+import streamlit as st
+import app
+import page_vpp_view
+page_vpp_view.render = lambda view: st.session_state.__setitem__("vpp_view_seen", view)
+st.session_state["vpp_ctx"] = app.build_context()
+app.page_vpp_view()
+"""
+    at = AppTest.from_string(script, default_timeout=60).run()
+    assert not at.exception
+    view = at.session_state["vpp_view_seen"]
+    assert view["status"] == status
+    assert view["realtime"] is None  # collector 가 없으면 실측 게이지는 "응답 없음"
+    if milp:
+        assert view["plan_day"] == "09/17" and view["renewables"] is False
+        # 통합 관제 ESS 카드와 같은 peak_shaving 계획, VSS 는 실제 결과가 없으면 비운다 (목업 금지)
+        assert view["ess_plan"]["cut_pct"] == 5.0
+        assert view["optimization"]["vss_pct"] is None
+        assert view["co2_factor"] and "fuel_mw" in view  # generators.yaml 배출계수, 연료별 출력
+
+
+def test_vpp_scene_has_required_panels() -> None:
+    # 과제 원문 10번(실시간 수급 게이지·Merit Order 스택·탄소·알람)
+    # + 2장 4번(최적화 결과·위기) + 모듈 3(ESS 충방전·피크 감소)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for text in ("실시간 전력 수급", "Merit Order", "ESS 충·방전", "피크 감소", "최적화 결과",
+                 "탄소 배출", "위기 시나리오"):
+        assert text in html, text
+
+
+def test_vpp_scene_has_crisis_effects() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    # 폭염 = 화면을 일렁이게 하는 WebGL 왜곡 셰이더 (SVG 필터는 매 프레임 캔버스를 읽어 느리다),
+    # 램프다운 = 태양광 위 구름, 탈락 = 경보등
+    for text in ("heatShader", "clouds", "alarmLight", "crisis_effects"):
+        assert text in html, text
+    assert "feDisplacementMap" not in html
+
+
+def test_vpp_scene_outage_removes_mw_not_units() -> None:
+    # 과제 기준은 "1,400MW 탈락" 이고 generators.yaml 원자력 1기는 5,210MW 라 "1기 탈락" 이라고 하면
+    # 기수와 MW 가 어긋난다 → 가동 기수는 그대로 두고 MW 만 뺀다
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "1기 탈락" not in html and "s.on -= 1" not in html
+    assert "MW 탈락" in html
+
+
+def test_vpp_scene_outage_target_is_selectable() -> None:
+    # 탈락 발전소는 고정이 아니라 기본값(trip_default) + 클릭으로 바꾼다. 기수는 그대로, MW 만 뺀다
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "trip_default" in html and "state.trip" in html
+    assert "1기 탈락" not in html and "s.on -= 1" not in html
+    assert 'name === "원자력" && s.on > 0' not in html
+    assert "MW 탈락" in html
+
+
+def test_vpp_scene_separates_dispatchable_and_renewable_zones() -> None:
+    # 원자력·석탄·LNG·수력(MILP 가 켜고 끄는 급전 발전원)과
+    # 태양광·풍력(날씨 따라 들어오는 재생에너지)을
+    # 다른 구역(바닥판)에 둔다
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "ZONES" in html
+
+
+def test_vpp_scene_has_no_supply_chips() -> None:
+    # 3D 안의 공급 칩 목록(이름 + 출력)과 지시선은 없다 — 같은 값이 오른쪽 공급 구성에 있다
+    # (2026-11-30 사용자 결정). 구역 번호·이름 카드도 없다
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for gone in ("function chip(", "const COL = [", "function placeLabels(", 'id="leads"',
+                 "mkLabel(", 'className = "mark"', "zoneTags"):
+        assert gone not in html, gone
+
+
+def test_vpp_scene_supply_mix_has_total_and_fills_column() -> None:
+    # 공급 구성에 VPP 관제센터 총 공급을 다른 발전원처럼 한 줄로, 카드는 오른쪽 열 아래까지 늘린다
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "VPP 관제센터 총 공급" in html and 'id="mix"' in html
+    assert "#mix { flex: 1" in html
+
+
+def test_vpp_scene_has_no_heavy_fog() -> None:
+    # 카메라가 장면에서 300 이상 떨어져 있어 안개가 가까이서 시작하면 화면 전체가 뿌옇다
+    import re
+
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    near = re.search(r"new THREE\.Fog\(scene\.background, (\d+)", html)
+    assert near and int(near.group(1)) >= 600
+
+
+def test_vpp_scene_tiles_are_spread_out() -> None:
+    # 타일(폭 27, 깊이 25) 사이가 너무 붙지 않게: 가장 가까운 두 타일 중심 거리 >= 38
+    import itertools
+    import re
+
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    block = re.search(r"const POS = \{(.*?)\};", html, re.S).group(1)
+    pos = [(float(x), float(z)) for x, z in re.findall(r"\[(-?\d+), (-?\d+)\]", block)]
+    assert len(pos) == 8
+    gap = min(((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** .5
+              for a, b in itertools.combinations(pos, 2))
+    assert gap >= 38
+
+
+def test_vpp_scene_has_focus_frame() -> None:
+    # 카드 확대(드릴다운) 공통 틀: 패널·어두운 층·열고 닫기·숫자 트윈·움직임 줄이기·ESC
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for text in ('id="focus"', 'id="dim"', "function openFocus(", "function closeFocus(",
+                 "function tween(", "prefers-reduced-motion", '"Escape"', "const FOCUS = {"):
+        assert text in html, text
+
+
+def test_vpp_scene_focus_realtime_ess_opt() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for text in ("FOCUS.realtime = ", "FOCUS.ess = ", "FOCUS.opt = ",
+                 "절감률 = (규칙 − MILP) ÷ 규칙", "VSS = (EEV − RP) ÷ EEV",
+                 "피크 감소 운전 계획 기준"):
+        assert text in html, text
+
+
+def test_vpp_scene_focus_merit_carbon_crisis() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for text in ("FOCUS.merit = ", "FOCUS.carbon = ", "지금 가격을 정하는 발전원",
+                 "계획 기준 · 위기 미반영"):
+        assert text in html, text
+
+
+def test_vpp_scene_focus_timers_are_guarded() -> None:
+    # 열고 닫는 전환(430·450ms) 중에 ESC·다른 클릭이 와도
+    # 늦게 도는 타이머가 3D 캔버스를 떼어 내지 않게
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "focus.gen" in html and "clearTimeout(focus.tOpen)" in html
+    assert "clearTimeout(focus.tClose)" in html
+
+
+def test_vpp_scene_formulas_reproduce_shown_percent() -> None:
+    # 식에 보이는 숫자로 직접 계산하면 화면 % 가 나와야 한다 → 반올림이 큰 GW·억원 대신 MW·0.01억원
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "const mw0 =" in html and "const eok2 =" in html
+    assert "발전기 부하 = 수요 − ESS 방전(+충전) − 부하차단" in html
+
+
+def test_vpp_scene_crisis_opens_no_window_but_shows_formula() -> None:
+    # 위기를 눌러도 확대 창은 열지 않는다. 대신 3D 왼쪽 아래 카드에 예비율과 실제 값을 넣은 식
+    # (2026-11-30 사용자 결정)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert 'openFocus("crisis"' not in html and "FOCUS.crisis" not in html
+    assert "window.vppScene" not in html and '"lift"' not in html
+    assert "예비율 = (공급 능력′ − 발전기 부하′) ÷ 발전기 부하′" in html
+    assert "function renderBanner(" in html
+
+
+def test_vpp_scene_realtime_is_a_gauge_not_a_battery() -> None:
+    # 배터리 모양은 ESS 전용. 실시간 수급(전력망 전체)은 반원 계기판 — 카드와 확대 화면 모두
+    # (2026-11-30 사용자 선택)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "function gaugeSvg(" in html
+    assert 'gaugeSvg("rtCardGauge"' in html and 'gaugeSvg("rtGauge"' in html
+    assert "capacityColumnSvg" not in html and 'batterySvg("rtBat"' not in html
+
+
+def test_vpp_scene_hour_change_is_smooth() -> None:
+    # 시간이 한 칸 넘어갈 때: 숫자는 이전 값에서 흘러가듯(animateNums),
+    # 시각 선·점은 미끄러지듯(slideMarks), 재생 중 슬라이더 손잡이는 끊김 없이
+    # (step="any" + requestAnimationFrame). 값은 계획의 시각 값 그대로
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for text in ("function animateNums(", "function slideMarks(", "data-slide=", 'step="any"',
+                 "function playStep("):
+        assert text in html, text
+    assert "setInterval(" not in html  # 1.2초마다 툭 건너뛰던 재생
+    # 진행률은 rAF 시각이 아니라 performance.now 로, 0~1 로 묶는다
+    # (rAF 기준이 다르면 숫자가 튄다)
+    assert "(now - t0)" not in html
+
+
+def test_vpp_scene_optimization_split_milp_two_stage() -> None:
+    # 최적화 결과는 MILP 반 · Two-Stage 반.
+    # API 응답·제약 조건 충족은 보이지 않는다 (2026-11-30 사용자 결정)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert 'class="opt-half ${cls}"' in html
+    assert 'cls: "milp", name: "MILP"' in html and 'cls: "ts", name: "Two-Stage"' in html
+    for gone in ("API 응답", "제약 조건"):
+        assert gone not in html, gone
+
+
+def test_vpp_scene_optimization_card_meter_and_cost_bars() -> None:
+    # 최적화 결과 반쪽마다: 목표선이 있는 달성 막대 + 비교 비용 두 줄 막대 + 차액 (2026-11-30)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for part in ("opt-meter", "opt-goal", "opt-cost", "opt-diff", "optHalf("):
+        assert part in html, part
+    assert "#opt .opt-split" in html and "height: 100%" in html
+
+
+def test_vpp_scene_timeline_shows_demand_and_alarm_hours() -> None:
+    # 시간 바 = 3D 하단 전체 폭 타임라인: 24시간 수요 곡선,
+    # 예비율 Warning·Critical 시간대 띠, 밤 음영,
+    # 세로 막대 손잡이 (2026-11-30 사용자 선택)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert 'id="tline"' in html and "function renderTimeline(" in html
+    assert "#hour::-webkit-slider-thumb" in html
+
+
+def test_vpp_scene_realtime_card_fills_height() -> None:
+    # 실시간 전력 수급 카드는 세로 배치: 예비율 계기판 → 수요·공급 막대 → 예비력, 카드 높이에 고르게
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "flex-direction: column; justify-content: space-evenly" in html
+    assert 'class="rt-gauge"' in html
+
+
+def test_vpp_scene_has_no_spreading_glow() -> None:
+    # 빛이 번지는 효과는 모두 뺀다 (2026-11-30 사용자):
+    # 바닥 발광판·후광·해무리·경보 번짐, CSS 청록 번짐
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    for gone in ("glowTex", "halo", "heatFloor", "alarmGlow", "해무리", "0 0 12px rgba(25,230,193",
+                 "0 0 24px rgba(25,230,193", "inset 0 0 8px rgba(25,230,193"):
+        assert gone not in html, gone
+
+
+def test_vpp_scene_timeline_has_no_day_night_shading() -> None:
+    # 시간 그래프의 낮·밤 음영과 범례 "밤" 은 뺀다 (2026-11-30 사용자)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "밤</span>" not in html and "if (i < 7 || i > 18) s +=" not in html
+
+
+def test_vpp_scene_supply_mix_expands_with_solid_bars() -> None:
+    # 공급 구성도 눌러서 크게 (발전원별 연료비·출력·설비·이용률·가동·상태 + 비중),
+    # 막대는 끊긴 점선 대신 꽉 찬 막대
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert 'data-focus="mix"' in html and "FOCUS.mix = " in html
+    assert "#mix .bar .fill { background: var(--c)" in html
+
+
+def test_vpp_scene_ramp_keeps_clouds_and_stills_wind() -> None:
+    # 재생에너지 램프다운: 구름은 태양광 위에 머물고(흘러가 사라지지 않게),
+    # 풍차는 멈춘다 (바람 없음)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "% 48) - 24" not in html
+    assert "(1 - fx.ramp)" in html
+
+
+def test_vpp_scene_uses_alarm_colors() -> None:
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    # Two-Stage 탭과 같은 차콜 + 청록 관제 화면 (2026-11-27 사용자 결정, 주황 시안 대체)
+    assert "#19e6c1" in html and "#f5b942" in html and "#ff5d5d" in html
+    assert "#ff6a1a" not in html
 
 
 # ── collector 실측 ───────────────────────────────────────────────────────────
@@ -1239,3 +1657,159 @@ def test_page_defaults_keep_types(settings) -> None:
 def test_crisis_ok_column_follows_target(settings) -> None:
     col = logic.crisis_ok_column(settings)
     assert col == f"{settings.targets['crisis_reserve_pct']:g}% 유지"
+
+
+# ── 분석 페이지 (탄소·ESS 기간 분석) ─────────────────────────────────────────
+
+
+def _analysis_view():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import analysis_view
+    return analysis_view
+
+
+def _an_page():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import page_analysis_view
+    return page_analysis_view
+
+
+def test_nav_is_control_analysis_two_stage() -> None:
+    # 메뉴 = 통합 관제(3D) · 분석(기간 분석·예측·데이터) · Two-Stage. 예전 탭들은 메뉴에 없다
+    src = (DASHBOARD_DIR / "app.py").read_text(encoding="utf-8")
+    nav = src[src.index("st.navigation(["):src.index("])", src.index("st.navigation(["))]
+    assert re.findall(r'title="([^"]+)"', nav) == ["통합 관제", "분석", "Two-Stage 테스트"]
+    assert re.search(r'st\.Page\(page_analysis_view, title="분석"', nav)
+    assert not re.search(r"\bpage_analysis\b|\bpage_data\b|\bpage_overview\b", nav)
+
+
+def test_analysis_page_without_services(monkeypatch, fresh_cache) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def down(*a, **k):
+        raise requests.ConnectionError()
+
+    monkeypatch.setattr(logic.requests, "request", down)
+    monkeypatch.syspath_prepend(str(DASHBOARD_DIR))
+    script = """
+import streamlit as st
+import app
+import page_analysis_view
+page_analysis_view.render = lambda period: st.session_state.__setitem__("fd_seen", period)
+st.session_state["vpp_ctx"] = app.build_context()
+app.page_analysis_view()
+"""
+    at = AppTest.from_string(script, default_timeout=60).run()
+    assert not at.exception
+    period = at.session_state["fd_seen"]
+    # 목업 없이 이유를 말한다
+    assert period["status"] == "none" and period["reason"] == "collector 응답 없음"
+    assert at.date_input(key="analysis_period")  # 분석 기간은 페이지 안에서 고른다
+
+
+# ── 분석 페이지: 탄소·ESS 기간 분석 (과제 모듈 3 "대시보드에서 분석 기간 선택") ──────
+
+
+def _period_rows(hours: int, skip: int | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """5분 수요 (시간 h 는 1000+h MW) 와 시간별 거래량 (태양광 10·풍력 5·신재생 1·원자력 50)."""
+    start = pd.Timestamp("2026-10-30 00:00")
+    demand = pd.DataFrame([
+        {"ts": start + pd.Timedelta(minutes=5 * i), "demand_mw": 1000.0 + i // 12}
+        for i in range(hours * 12) if skip is None or i // 12 != skip])
+    trading = pd.DataFrame([{"ts": start + pd.Timedelta(hours=h), "fuel": f, "trade_mwh": mw}
+                            for h in range(hours)
+                            for f, mw in (("solar", 10.0), ("wind", 5.0), ("renewable", 1.0),
+                                          ("nuclear", 50.0))])
+    return demand, trading
+
+
+def test_period_net_demand_subtracts_must_take_hourly() -> None:
+    # MilpRequest 계약: 순수요 = 수요 - (태양광 + 풍력 + 신재생). 수요는 5분 값의 시간 평균
+    demand, trading = _period_rows(48)
+    net, ts = logic.period_net_demand(demand, trading, date(2026, 10, 30), 2)
+    assert len(net) == 48 and net[0] == 1000.0 - 16 and net[47] == 1047.0 - 16
+    assert ts[0] == pd.Timestamp("2026-10-30 00:00") and ts[-1] == pd.Timestamp("2026-10-31 23:00")
+
+
+def test_period_net_demand_missing_hour_is_none() -> None:
+    demand, trading = _period_rows(24, skip=5)
+    assert logic.period_net_demand(demand, trading, date(2026, 10, 30), 1) is None
+    assert logic.period_net_demand(pd.DataFrame(), trading, date(2026, 10, 30), 1) is None
+
+
+def test_clamp_period_to_milp_horizon() -> None:
+    # MILP 는 한 번에 168시간까지 → 분석 기간은 최대 7일 (끝 날짜 기준으로 자른다)
+    assert logic.ANALYSIS_MAX_DAYS == 7
+    s, e = logic.clamp_period(date(2026, 10, 1), date(2026, 10, 31), logic.ANALYSIS_MAX_DAYS)
+    assert (s, e) == (date(2026, 10, 25), date(2026, 10, 31))
+
+
+def _plan(carbon: list[float], ess: list[float] | None = None, cut: float = 6.0,
+          cost: float = 100e8, by_fuel: dict | None = None) -> dict:
+    """logic.parse_milp 결과 중 기간 분석이 쓰는 키만."""
+    return {"carbon_hourly_ton": carbon, "carbon_ton": sum(carbon), "milp_cost_won": cost,
+            "carbon_by_fuel_ton": by_fuel or {},
+            "ess_mw": ess or [0.0] * len(carbon),
+            "ess": {"peak_before_mw": 100.0, "peak_after_mw": 100.0 - cut,
+                    "peak_reduction_pct": cut, "soc_pct": [50.0] * len(carbon)} if ess else None}
+
+
+def test_build_period_compares_ess_on_off(settings) -> None:
+    ts = [pd.Timestamp("2026-10-30 00:00") + pd.Timedelta(hours=h) for h in range(3)]
+    p = _analysis_view().build_period(settings, "10/30 하루", ts,
+                                      _plan([10.0, 20.0, 30.0], [5.0, -5.0, 0.0]),
+                                      _plan([12.0, 20.0, 30.0]))
+    assert p["status"] == "ok" and p["label"] == "10/30 하루"
+    assert p["ts"][0] == "2026-10-30T00:00:00"
+    assert p["co2_with"] == [10.0, 20.0, 30.0] and p["co2_without"] == [12.0, 20.0, 30.0]
+    assert p["total_with"] == 60.0 and p["total_without"] == 62.0
+    assert p["diff_pct"] == pytest.approx(-2 / 62 * 100)
+    assert p["ess_mw"] == [5.0, -5.0, 0.0] and p["soc_pct"] == [50.0, 50.0, 50.0]
+    assert p["cut_pct"] == 6.0 and p["ok"] is True  # 목표 5% 이상
+    assert p["before_mw"] == 100.0 and p["after_mw"] == 94.0
+
+
+def test_build_period_without_plans_says_why(settings) -> None:
+    p = _analysis_view().build_period(settings, "10/30 하루", [], None, None,
+                                      reason="collector 응답 없음")
+    assert p == {"status": "none", "label": "10/30 하루", "reason": "collector 응답 없음"}
+
+
+def test_analysis_html_is_period_only_and_safe() -> None:
+    # 분석 페이지 = 과제 필수인 탄소·ESS 기간 분석만 (예측 성적표·히트맵·상세표는 뺐다, 2026-11-30)
+    html = _an_page().page_html({"status": "none", "label": "-", "reason": "</script><b>"})
+    assert "</script><b>" not in html and "__DATA__" not in html
+    assert "<script src=" not in html  # 인터넷 없이 뜬다
+    for text in ("탄소·ESS 기간 분석", "ESS 있음", "ESS 없음", "피크 감소", "MILP 재계획"):
+        assert text in html, text
+    for gone in ("예측 성적표", "168시간 예측", "히트맵", "시간대 상세표"):
+        assert gone not in html, gone
+
+
+def test_two_stage_scene_has_no_fog() -> None:
+    # Two-Stage 3D 에 안개를 두지 않는다 — 멀리 있는 단지가 뿌옇게 가린다 (2026-11-30 사용자 요청)
+    html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
+    assert "THREE.Fog" not in html and "scene.fog" not in html
+
+
+def test_build_period_cost_carbon_tradeoff_and_fuel_share(settings) -> None:
+    # 1) ESS 있음·없음의 비용·탄소·피크 비교  2) 발전원별 탄소 기여 (큰 순, 비중 %)
+    ts = [pd.Timestamp("2026-11-01 00:00")]
+    p = _analysis_view().build_period(
+        settings, "11/01 하루", ts,
+        _plan([90.0], [1.0], cost=675e8, by_fuel={"nuclear": 5.0, "bituminous_coal": 85.0,
+                                                 "hydro": 0.0}),
+        _plan([80.0], cost=679e8),
+        names={"nuclear": "원자력", "bituminous_coal": "유연탄"})
+    assert p["cost_with"] == 675e8 and p["cost_without"] == 679e8
+    assert p["cost_diff_won"] == -4e8  # 음수 = ESS 로 아낀 돈
+    assert [f["name"] for f in p["by_fuel"]] == ["유연탄", "원자력", "hydro"]
+    top = p["by_fuel"][0]
+    assert top["ton"] == 85.0 and top["share_pct"] == pytest.approx(85 / 90 * 100)
+    assert p["by_fuel"][2]["share_pct"] == 0.0
+
+
+def test_analysis_html_has_tradeoff_and_fuel_share() -> None:
+    html = _an_page().page_html({"status": "none", "label": "-", "reason": "x"})
+    for text in ("비용·탄소 Trade-off", "발전원별 탄소 기여"):
+        assert text in html, text

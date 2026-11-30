@@ -410,7 +410,7 @@ $\Delta t = 1$h 이므로 $p_{g,t}$(MW)가 곧 발전량(MWh)이다. step 을 �
 ## 7. 시나리오 생성 `[D]`
 
 구현: `services/dispatch_api/scenarios.py` (생성·축약·검증), `forecast_client.py` (기준 예측 조회),
-API `POST /api/v1/scenarios`, 확인 화면은 대시보드 "시나리오 생성기" 페이지.
+API `POST /api/v1/scenarios`.
 파라미터는 `config/stochastic.yaml` 의 `scenario_generator`·`forecast` 블록.
 
 v2 (2026-11-03): forecast_api 의 예측과 90% 예측구간에서 출발하도록 처음부터 다시 짰다. 이전 v1

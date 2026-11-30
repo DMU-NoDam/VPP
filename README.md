@@ -128,8 +128,9 @@ docker-compose up --build
 | 페이지 | 내용 |
 | --- | --- |
 | 통합 관제 | 수요·공급·예비율 게이지와 알람(7% 미만 Warning, 5% 미만 Critical), Merit Order, 최적화 결과, 탄소 추이, ESS, 위기 시나리오(실측 하루 기준) |
-| 분석 상세 | 168h 예측·성능 지표, 최적화 상세, 분석 기간별 탄소·ESS, 위기 시나리오 게이지, 시간대 데이터(KPX 실측 믹스, 출력 히트맵, 시간대 상세표·CSV) |
-| Two-Stage · VSS | 시나리오 생성(`POST /api/v1/scenarios`: 경로·확률·검증·내보내기) → Two-Stage 풀이 → RP·EV·EEV·WS 비교, VSS 판정 |
+| 분석 상세 | 168h 예측·성능 지표, 최적화 상세, 분석 기간별 탄소·ESS, 위기 시나리오 게이지, 배출 내역 |
+| 시간대 데이터 | KPX 실측 믹스, 출력 히트맵, 시간대 상세표·CSV |
+| Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표) |
 
 판정 기준·알람 임계값·목업 값은 `config/dashboard.yaml`에 있다.
 
@@ -178,4 +179,4 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 | 이권희 | A 데이터·인프라 | collector 수집 파이프라인(KPX·data.go.kr·기상청·K-water), CSV 스냅샷과 data_api, `docs/data_sources.md`, 발전기 데이터 |
 | 최진솔 | B 예측 | forecast_api, LightGBM·LSTM 학습과 비교, Conformal 예측구간, 피처 엔지니어링 |
 | 육나윤 | C 최적화 | UC/ED MILP, Rule-based 베이스라인, ESS, 탄소 계산, 제약 사후 검증, config 로더, KPI 측정 스크립트, CI |
-| 민도련 | D 확률·문서·통합 | 시나리오 생성기, Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동, 대시보드, `formulation.md`·`api_spec.md` |
+| 민도현 | D 확률·문서·통합 | 시나리오 생성기, Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동, 대시보드, `formulation.md`·`api_spec.md` |
