@@ -64,10 +64,12 @@ class ApiSpec:
     timeout_short_s: float
     timeout_health_s: float
     timeout_scenarios_s: float
+    timeout_period_s: float
     stochastic_timeout_margin_s: float
     ttl_range_s: int
     ttl_scenarios_s: int
     ttl_stochastic_s: int
+    ttl_period_s: int
     ttl_health_s: int
 
 
@@ -165,6 +167,20 @@ def load_unit_fuels(path: Path | None = None) -> dict[str, str]:
             return {}
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     return {g["id"]: g["fuel"] for g in raw.get("generators", [])}
+
+
+def load_unit_specs(path: Path | None = None) -> dict[str, tuple[str, float]]:
+    """generators.yaml 의 유닛 id → (연료 코드, 최대 출력 MW). 못 찾으면 빈 dict.
+
+    한눈에 보기 탭이 발전원별 "켜진 기수 / 전체 기수" 를 세는 데 쓴다.
+    """
+    if path is None:
+        path = next((p for p in _config_candidates("generators.yaml", "GENERATORS_CONFIG")
+                     if p.exists()), None)
+        if path is None:
+            return {}
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return {g["id"]: (g["fuel"], float(g["p_max_mw"])) for g in raw.get("generators", [])}
 
 
 def cfg_value(node: Any, unit: str) -> Any:
@@ -273,10 +289,12 @@ def load_settings(path: Path | None = None) -> Settings:
             timeout_short_s=float(cfg_value(api["timeout_short"], "s")),
             timeout_health_s=float(cfg_value(api["timeout_health"], "s")),
             timeout_scenarios_s=cfg_value(api["timeout_scenarios"], "s"),
+            timeout_period_s=float(cfg_value(api["timeout_period"], "s")),
             stochastic_timeout_margin_s=float(cfg_value(api["stochastic_timeout_margin"], "s")),
             ttl_range_s=int(cfg_value(api["cache_ttl_range"], "s")),
             ttl_scenarios_s=int(cfg_value(api["cache_ttl_scenarios"], "s")),
             ttl_stochastic_s=int(cfg_value(api["cache_ttl_stochastic"], "s")),
+            ttl_period_s=int(cfg_value(api["cache_ttl_period"], "s")),
             ttl_health_s=int(cfg_value(api["cache_ttl_health"], "s")),
         ),
         forecast_history_days=int(cfg_value(raw["forecast_request"]["history"], "day")),
@@ -304,8 +322,13 @@ HIGHER_IS_BETTER: dict[str, bool] = {
 
 
 def meets(settings: Settings, key: str, value: float) -> bool:
-    """value 가 targets[key] 기준을 충족하는지."""
+    """value 가 targets[key] 기준을 충족하는지.
+
+    소수 6자리에서 반올림해 비교한다 — 서비스가 기준과 같은 값을 4.999999999999973 처럼 부동소수
+    오차를 섞어 주면 기준 미달로 보이기 때문이다.
+    """
     target = settings.targets[key]
+    value = round(value, 6)
     return value >= target if HIGHER_IS_BETTER[key] else value <= target
 
 
@@ -495,6 +518,18 @@ def parse_milp(data: dict, latency_s: float | None = None) -> dict | None:
         "demand_mw": [float(h["demand_mw"]) for h in data["hours"]],
         "ess_mw": [float(h["ess_mw"]) for h in data["hours"]],
         "units": data.get("units") or [],
+        # 한눈에 보기 탭(계획 기준 게이지·알람)용. 이 필드가 없던 응답은 nan
+        "supply_mw": [float(h.get("supply_mw", math.nan)) for h in data["hours"]],
+        "shed_mw": [float(h.get("shed_mw", 0.0)) for h in data["hours"]],
+        "reserve_pct": [float(h.get("reserve_pct", math.nan)) for h in data["hours"]],
+        "co2_t": [float(h.get("co2_t", math.nan)) for h in data["hours"]],
+        "merit": [
+            {"fuel": m["fuel"],
+             "fuel_cost_krw_per_mwh": float(m.get("fuel_cost_krw_per_mwh", math.nan)),
+             "capacity_mw": float(m.get("capacity_mw", math.nan))}
+            for m in sorted(data["merit_order"], key=lambda m: m["rank"])
+        ],
+        "ess_soc_pct": [float(v) for v in (data.get("ess") or {}).get("soc_pct") or []] or None,
     }
 
 
@@ -609,6 +644,31 @@ ZERO_COST_FUELS = ("solar", "wind", "renewable", "hydro")
 STORAGE_FUELS = ("pumped",)
 # 이 셋이 24시간 모두 있어야 하루치 실측으로 쓴다 (최근 날짜는 일부 발전원이 늦게 들어온다)
 CORE_FUELS = ("nuclear", "bituminous_coal", "lng")
+# MILP 순수요 = 수요 - 비급전 거래량 (shared/schemas.py MilpRequest.net_demand_mw 의 계약)
+MUST_TAKE_FUELS = ("solar", "wind", "renewable")
+
+
+def period_net_demand(
+    demand: pd.DataFrame, trading: pd.DataFrame, start: date, days: int,
+) -> tuple[list[float], list[pd.Timestamp]] | None:
+    """분석 기간의 시간별 순수요 (MILP 에 net_demand_mw 로 넘긴다)와 각 시각.
+
+    demand 는 collector power_demand 5분 값(시간 평균), trading 은 trading_by_fuel 시간 값이다.
+    dispatch_api 가 수집 데이터로 풀 때와 같은 방식이다. 한 시간이라도 비면 None —
+    MILP 의 램프·최소시간 제약은 1시간 등간격을 전제한다.
+    """
+    if demand.empty or trading.empty:
+        return None
+    index = pd.date_range(pd.Timestamp(start), periods=days * 24, freq="h")
+    d = demand.assign(ts=pd.to_datetime(demand.ts))
+    hourly = d.groupby(d.ts.dt.floor("h")).demand_mw.mean().reindex(index)
+    t = trading[trading.fuel.isin(MUST_TAKE_FUELS)].assign(ts=lambda x: pd.to_datetime(x.ts))
+    wide = t.pivot_table(index="ts", columns="fuel", values="trade_mwh", aggfunc="sum")
+    wide = wide.reindex(index=index, columns=list(MUST_TAKE_FUELS))
+    net = hourly - wide.sum(axis=1, min_count=len(MUST_TAKE_FUELS))
+    if net.isna().any():
+        return None
+    return [float(v) for v in net], list(index)
 
 
 def rows_frame(result: ApiResult, numeric: tuple[str, ...]) -> pd.DataFrame:
@@ -666,6 +726,24 @@ def latest_supply(result: ApiResult) -> dict | None:
         "prev_supply_mw": None if prev is None else float(prev.supply_mw),
         "prev_reserve_pct": None if prev is None else float(prev.reserve_pct),
     }
+
+
+def supply_trend(result: ApiResult, step_min: int = 10) -> list[dict]:
+    """collector power_demand(5분) → 실측 예비율 추이 [{"time": "HH:MM", "reserve_pct"}], 오래된 순.
+
+    step_min 분마다 한 점으로 솎는다. 예비율 식은 latest_supply 와 같다. 행이 없으면 [].
+    """
+    df = rows_frame(result, ("demand_mw", "supply_mw"))
+    if df.empty or "supply_mw" not in df:
+        return []
+    df = df.dropna(subset=["demand_mw", "supply_mw"], ignore_index=True)
+    df = df[df.demand_mw > 0].reset_index(drop=True)
+    if df.empty:
+        return []
+    df["ts"] = pd.to_datetime(df["ts"])
+    df = df[df.ts.dt.minute % step_min == 0].sort_values("ts")
+    reserve = (df.supply_mw - df.demand_mw) / df.demand_mw * 100
+    return [{"time": f"{ts:%H:%M}", "reserve_pct": float(r)} for ts, r in zip(df.ts, reserve)]
 
 
 def latest_full_day(trading: pd.DataFrame) -> date | None:
@@ -865,6 +943,29 @@ def parse_forecast(data: dict) -> tuple[pd.DataFrame, dict]:
     return fc, metrics
 
 
+def parse_renewables(data: dict) -> pd.DataFrame:
+    """forecast_api POST /forecast 응답 → 태양광·풍력 예측 (ts, solar_mw, wind_mw).
+
+    ts 는 시간대 정보를 뗀 Timestamp 다 (MILP 계획 시각과 비교하려고). 한쪽만 있으면 다른 쪽은 0,
+    둘 다 없으면 빈 표.
+    """
+    fcs = data.get("forecasts", {})
+    series = {}
+    for code in ("solar", "wind"):
+        if code in fcs and fcs[code].get("points"):
+            pts = fcs[code]["points"]
+            ts = pd.to_datetime([p["datetime"] for p in pts])
+            ts = ts.tz_localize(None) if ts.tz is not None else ts
+            series[f"{code}_mw"] = pd.Series([float(p["predicted"]) for p in pts], index=ts)
+    if not series:
+        return pd.DataFrame(columns=["ts", "solar_mw", "wind_mw"])
+    frame = pd.DataFrame(series).fillna(0.0)
+    for col in ("solar_mw", "wind_mw"):
+        if col not in frame:
+            frame[col] = 0.0
+    return frame.rename_axis("ts").reset_index()[["ts", "solar_mw", "wind_mw"]]
+
+
 # ── 목업 데이터 ──────────────────────────────────────────────────────────────
 
 # 수요·태양광 곡선, 요일 계수, 노이즈 등 목업 값은 config/dashboard.yaml 의 mock (Settings.mock).
@@ -1030,6 +1131,9 @@ def sample_timeseries(
 
 
 MAX_PERIOD_DAYS = 31
+# 분석 페이지의 탄소·ESS 기간 분석은 그 기간을 MILP 로 다시 푼다. MILP API 는 한 번에
+# horizon_h ≤ 168 (shared/schemas.py MilpRequest) 이라 최대 7일이다
+ANALYSIS_MAX_DAYS = 7
 
 
 def sample_day(settings: Settings, day: date, adjust: Adjust | None = None) -> pd.DataFrame:
@@ -1046,11 +1150,13 @@ def sample_day(settings: Settings, day: date, adjust: Adjust | None = None) -> p
     return df
 
 
-def clamp_period(start: date, end: date) -> tuple[date, date]:
-    """분석 기간 정리: 순서를 맞추고 최대 MAX_PERIOD_DAYS 일로 자른다 (끝 날짜 기준)."""
+def clamp_period(
+    start: date, end: date, max_days: int = MAX_PERIOD_DAYS,
+) -> tuple[date, date]:
+    """분석 기간 정리: 순서를 맞추고 최대 max_days 일로 자른다 (끝 날짜 기준)."""
     if end < start:
         start, end = end, start
-    return max(start, end - timedelta(days=MAX_PERIOD_DAYS - 1)), end
+    return max(start, end - timedelta(days=max_days - 1)), end
 
 
 def sample_period(

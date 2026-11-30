@@ -31,12 +31,16 @@ def load_data() -> dict | None:
     return mix.load()
 
 
-@st.cache_data
-def scene_template() -> str:
-    html = SCENE.read_text(encoding="utf-8")
+def inline_vendor(html: str) -> str:
+    """HTML 의 /*__VENDOR:파일__*/ 자리에 vendor JS 를 넣는다 (한눈에 보기 탭도 같이 쓴다)."""
     for name in VENDOR_FILES:
         html = html.replace(f"/*__VENDOR:{name}__*/", (VENDOR / name).read_text(encoding="utf-8"))
     return html
+
+
+@st.cache_data
+def scene_template() -> str:
+    return inline_vendor(SCENE.read_text(encoding="utf-8"))
 
 
 def scene_html(payload: dict) -> str:

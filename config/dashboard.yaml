@@ -31,6 +31,10 @@ api:
   timeout_short: {value: 5.0, unit: s, source: "[가정] collector 조회·미리 계산 결과 조회 (바로 응답)"}
   timeout_health: {value: 2.0, unit: s, source: "[가정] /health. 꺼진 서비스 때문에 화면이 오래 멈추지 않게"}
   timeout_scenarios: {value: 30, unit: s, source: "[가정] POST /scenarios (표본 생성·축약)"}
+  timeout_period:
+    value: 90
+    unit: s
+    source: "[가정] 분석 기간 MILP 재계획 (7일=168h 한 번 약 22초, 2026-11-30 측정) + 여유"
   stochastic_timeout_margin:
     value: 60.0
     unit: s
@@ -39,6 +43,7 @@ api:
   cache_ttl_range: {value: 300, unit: s, source: "[가정] collector 구간 조회·forecast·MILP 캐시"}
   cache_ttl_scenarios: {value: 600, unit: s, source: "[가정] 시나리오 생성 결과 캐시"}
   cache_ttl_stochastic: {value: 1800, unit: s, source: "[가정] Two-Stage 테스트 결과 캐시 (풀이가 길다)"}
+  cache_ttl_period: {value: 3600, unit: s, source: "[가정] 분석 기간 재계획 캐시 (지난 실측이라 잘 안 바뀐다)"}
   cache_ttl_health: {value: 30, unit: s, source: "[가정] /health 캐시"}
 
 # POST /forecast 요청 조건

@@ -1,0 +1,1676 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    /* Two-Stage 탭과 같은 관제 화면 팔레트: 차콜 그레이 + 청록 포인트. 알람은 노랑(Warning)·빨강(Critical) */
+    --bg: #15171a; --panel: #1d2024; --panel2: #262a2f; --line: rgba(255,255,255,.07); --text: #e8eaed;
+    --sub: #8b9099; --accent: #19e6c1; --accent2: #e8eaed; --ok: #19e6c1; --warn: #f5b942; --bad: #ff5d5d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+               font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif; }
+  #app { display: grid; grid-template-columns: 262px 1fr 282px; grid-template-rows: 50px 610px 250px;
+         height: 958px; gap: 12px; padding: 12px; }
+  header { grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between;
+           padding: 0 18px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
+  header .brand { font-size: 17px; font-weight: 700; }
+  header .meta { font-size: 13px; color: var(--sub); display: flex; gap: 8px; align-items: center; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .ph { display: flex; align-items: center; padding: 12px 14px 6px; font-size: 13px; font-weight: 700; gap: 8px; }
+  .ph::before { content: ""; flex: none; border-left: 6px solid var(--accent);
+                border-top: 4px solid transparent; border-bottom: 4px solid transparent; }
+  .ph em { margin-left: auto; font-style: normal; color: var(--accent); font-size: 12px; }
+  .chip { font-size: 10px; padding: 1px 7px; border-radius: 999px; margin-left: 6px; color: var(--c); background: color-mix(in srgb, var(--c) 14%, transparent); }
+  header .chip { font-size: 11px; padding: 2px 9px; }
+  /* 왼쪽: 지금 상태 카드 + 위기 시나리오 목록 */
+  #leftcol { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  #summary { padding-bottom: 10px; border-color: rgba(25,230,193,.35); }
+  #summary .sub { padding: 0 14px 8px; font-size: 11px; color: var(--sub); }
+  .card { margin: 0 8px 6px; padding: 8px 10px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); }
+  .card .tag { font-size: 11px; font-weight: 700; color: var(--c); }
+  .card .num { font-size: 26px; font-weight: 800; color: var(--c); line-height: 1.2; }
+  .card .num small { font-size: 12px; font-weight: 600; margin-left: 4px; }
+  .card .nm { font-size: 12px; color: var(--sub); }
+  #left { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  #list { overflow: hidden; padding: 0 8px 8px; }
+  .sep { font-size: 11px; color: var(--sub); padding: 4px 6px 6px; }
+  .item { border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; margin-bottom: 6px;
+          cursor: pointer; background: var(--panel2); transition: all .2s; }
+  .item:hover { border-color: rgba(25,230,193,.4); }
+  .item.sel { border-color: var(--accent); background: rgba(25,230,193,.10); box-shadow: inset 3px 0 0 var(--accent); }
+  .item.dis { cursor: default; opacity: .5; }
+  .item .top { display: flex; align-items: center; justify-content: space-between; }
+  .item .nm { font-size: 13px; font-weight: 700; }
+  .item .v { font-weight: 700; font-size: 15px; }
+  .item .d { font-size: 11px; color: var(--sub); margin-top: 3px; }
+  /* 가운데: 3D 단지 */
+  #stage { position: relative; overflow: hidden; }
+  #stage canvas { display: block; width: 100%; height: 100%; border-radius: 8px; }
+  #labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  /* 위쪽 KPI 줄 */
+  #kpis { position: absolute; left: 14px; right: 14px; top: 12px; display: flex; gap: 10px; pointer-events: none; }
+  .kpi { flex: 1; display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 6px;
+         background: rgba(29,32,36,.88); border: 1px solid var(--line); min-width: 0; }
+  .kpi .ic { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+             border: 1px solid rgba(25,230,193,.5); color: var(--accent); font-size: 12px; font-weight: 700; }
+  .kpi > div { min-width: 0; }
+  .kpi small { display: block; font-size: 11px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi b { display: block; font-size: 15px; white-space: nowrap; }
+  #banner { position: absolute; left: 14px; bottom: 96px; padding: 7px 11px; border-radius: 6px;
+            background: rgba(29,32,36,.88); border: 1px solid var(--line); font-size: 13px; font-weight: 700; }
+  #banner small { display: block; color: var(--sub); font-size: 11px; font-weight: 400; margin-top: 2px; }
+  /* 위기를 고르면: 예비율을 크게 + 실제 값을 넣은 계산식 */
+  #banner.crisis { padding: 10px 14px 9px; border-color: color-mix(in srgb, var(--c) 55%, transparent);
+                   box-shadow: 0 8px 24px rgba(0,0,0,.35); max-width: 560px; }
+  #banner .bt { font-size: 13px; }
+  #banner .bp { font-size: 34px; font-weight: 800; color: var(--c); line-height: 1.15; margin: 2px 0 4px; }
+  #banner .bp small { display: inline; font-size: 15px; font-weight: 700; color: var(--c); margin-left: 6px; }
+  #banner .bf { font-size: 12px; font-weight: 500; color: var(--text); line-height: 1.6; }
+  #banner .bf .op { color: var(--sub); }
+  #err { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+         color: var(--sub); font-size: 15px; text-align: center; padding: 20px; background: rgba(21,23,26,.55); }
+  /* 시간 바: 3D 하단 전체 폭 타임라인. 뒤에 24시간 수요 곡선·경보 시간대 띠·밤 음영, 손잡이는 세로 막대 */
+  #controls { position: absolute; left: 14px; right: 14px; bottom: 12px; display: flex; gap: 12px;
+              align-items: center; padding: 8px 14px; border-radius: 8px; background: rgba(29,32,36,.94); border: 1px solid var(--line); }
+  #tline { position: relative; flex: 1; height: 58px; min-width: 0; }
+  #tline svg { position: absolute; inset: 0 0 14px 0; width: 100%; height: calc(100% - 14px); overflow: visible; }
+  #tline .ticks { position: absolute; left: 0; right: 0; bottom: 0; height: 12px; font-size: 10px; color: var(--sub); }
+  #tline .ticks span { position: absolute; transform: translateX(-50%); }
+  #tline .ticks span { white-space: nowrap; }
+  #tline .ticks span:first-child { transform: none; }
+  #tline .ticks span:last-child { transform: translateX(-100%); }
+  #controls .lg { display: grid; grid-template-columns: auto auto; gap: 2px 10px; font-size: 10px; color: var(--sub); white-space: nowrap; }
+  #controls .lg i { display: inline-block; width: 10px; height: 4px; border-radius: 1px; margin-right: 3px; vertical-align: middle; }
+  #hour { position: absolute; left: 0; right: 0; top: 0; width: 100%; height: calc(100% - 14px); margin: 0;
+          background: transparent; -webkit-appearance: none; appearance: none; cursor: pointer; }
+  #hour::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+  #hour::-webkit-slider-thumb { -webkit-appearance: none; width: 4px; height: 44px; border-radius: 2px; background: var(--accent); }
+  #hour::-moz-range-track { height: 100%; background: transparent; }
+  #hour::-moz-range-thumb { width: 4px; height: 44px; border: 0; border-radius: 2px; background: var(--accent); }
+  #hour:disabled { cursor: default; }
+  #hourVal { color: var(--text); font-size: 16px; font-weight: 800; min-width: 40px; text-align: right; }
+  #play { background: transparent; color: var(--accent); border: 1px solid rgba(25,230,193,.5); border-radius: 6px;
+          width: 30px; height: 26px; cursor: pointer; font-size: 12px; }
+  #play.on { color: #10221e; background: var(--accent); }
+  /* 오른쪽: 예비율 링 · 공급 구성 · 탄소 */
+  #right { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+  #right .panel { padding-bottom: 10px; }
+  /* 공급 구성은 오른쪽 열 아래까지 늘리고, 줄 사이를 고르게 벌려 빈틈이 없게 */
+  #mix { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #mix #bars { flex: 1; display: flex; flex-direction: column; justify-content: space-evenly; }
+  #mix .bar .track { height: 8px; border-radius: 4px; background: var(--panel2); }
+  #mix .bar .fill { background: var(--c); border-radius: 4px;
+                    background-image: linear-gradient(90deg, rgba(0,0,0,.22), rgba(255,255,255,.08)); }
+  #mix .bar.total { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+  #mix .bar.total .row b { font-size: 14px; }
+  .gauge { display: flex; align-items: center; gap: 12px; padding: 2px 14px 0; }
+  .gauge .txt { font-size: 12px; color: var(--sub); line-height: 1.7; }
+  .gauge .txt b { color: var(--text); }
+  .kv { display: flex; justify-content: space-between; padding: 0 14px 4px; font-size: 11px; color: var(--sub); }
+  .bar { padding: 3px 14px; font-size: 11px; color: var(--sub); }
+  .bar .row { display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .bar .row small { color: var(--sub); opacity: .8; margin-left: 4px; }
+  .bar .row b { color: var(--text); font-size: 12px; }
+  .bar .track { height: 6px; background: var(--panel2); border-radius: 1px; overflow: hidden; }
+  .bar .fill { height: 100%; background: repeating-linear-gradient(90deg, var(--c) 0 5px, transparent 5px 7px); transition: width .5s; }
+  .bar .no { display: inline-grid; place-items: center; width: 16px; height: 16px; margin-right: 6px; border-radius: 3px;
+             font-size: 10px; font-weight: 700; color: #15171a; background: var(--c); }
+  /* 아래 줄: 과제가 요구하는 나머지 화면 (실시간 수급 · Merit Order 스택 · ESS · 탄소 · 최적화 결과) */
+  #bottom { grid-column: 1 / 4; display: grid; grid-template-columns: 1fr 1.55fr 1.25fr 1fr 1.2fr; gap: 12px; min-height: 0; }
+  #bottom .panel { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  /* ── 카드 확대(드릴다운): 누른 카드가 제자리에서 가운데로 커지고(FLIP), 나머지는 어두워진다 ── */
+  [data-focus], #list .item { cursor: zoom-in; }
+  #bottom .panel[data-focus]:hover, #mix[data-focus]:hover { border-color: rgba(25,230,193,.45); }
+  #dim { position: fixed; inset: 0; background: rgba(10,11,13,.62); opacity: 0; pointer-events: none;
+         transition: opacity .35s; z-index: 40; }
+  #dim.on { opacity: 1; pointer-events: auto; }
+  #focus { position: absolute; display: none; z-index: 45; transform-origin: 0 0; overflow: hidden;
+           border-color: rgba(25,230,193,.4); box-shadow: 0 18px 60px rgba(0,0,0,.55);
+           flex-direction: column; background: var(--panel); }
+  #focus.open { display: flex; }
+  #focus.anim { transition: transform .45s cubic-bezier(.2,.8,.2,1); }
+  #focusHead { display: flex; align-items: center; gap: 10px; padding: 12px 16px 8px; font-size: 15px; font-weight: 700; }
+  #focusHead::before { content: ""; border-left: 7px solid var(--accent); border-top: 5px solid transparent; border-bottom: 5px solid transparent; }
+  #focusHead .when { color: var(--sub); font-size: 12px; font-weight: 500; }
+  #focusHead .x { margin-left: auto; background: transparent; color: var(--sub); border: 1px solid var(--line);
+                  border-radius: 6px; width: 30px; height: 28px; cursor: pointer; font-size: 14px; }
+  #focusHead .x:hover { color: var(--text); border-color: var(--sub); }
+  #focusBody { position: relative; flex: 1; min-height: 0; padding: 4px 18px 70px; opacity: 0; transition: opacity .2s; }
+  #focus.ready #focusBody { opacity: 1; }
+  #focus #controls { z-index: 2; }
+  /* 안쪽 요소가 차례로 등장 (--i = 순서) */
+  #focus.ready .rv { opacity: 0; transform: translateY(10px); animation: rv .45s cubic-bezier(.2,.8,.2,1) forwards;
+                     animation-delay: calc(var(--i, 0) * 140ms); }
+  @keyframes rv { to { opacity: 1; transform: none; } }
+  /* 확대 화면 안 공통 */
+  .fx { display: grid; gap: 18px; height: 100%; }
+  .fx-2 { grid-template-columns: 260px 1fr; }
+  .fx-card { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  .fx-k { font-size: 12px; color: var(--sub); }
+  .fx-big { font-size: 44px; font-weight: 800; line-height: 1.1; letter-spacing: -.5px; }
+  .fx-big small { font-size: 18px; font-weight: 600; margin-left: 4px; }
+  .fx-row { display: flex; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; color: var(--sub); }
+  .fx-row b { color: var(--text); }
+  .fx-note { font-size: 12px; color: var(--sub); margin-top: 6px; }
+  .fx svg { display: block; width: 100%; }
+  .fx svg .draw { stroke-dasharray: 2000; stroke-dashoffset: 2000; animation: draw 1.1s .3s ease forwards; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  .fx svg .bar { transform-box: fill-box; transform-origin: 50% 100%; animation: barup .5s cubic-bezier(.2,.8,.2,1) both; }
+  .fx svg .bar.neg { transform-origin: 50% 0; }
+  @keyframes barup { from { transform: scaleY(0); } }
+  .fx-eq { font-size: 30px; font-weight: 700; line-height: 1.6; text-align: center; letter-spacing: -.3px; }
+  .fx-eq .op { color: var(--sub); font-weight: 500; }
+  .fx-eq .res { font-size: 46px; font-weight: 800; }
+  .fx table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .fx td, .fx th { padding: 5px 8px; border-top: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  .fx th { color: var(--sub); font-weight: 500; border-top: 0; }
+  .fx td:first-child, .fx th:first-child { text-align: left; }
+  .fx tr.hl td { color: var(--text); font-weight: 700; background: rgba(25,230,193,.08); }
+  .fx svg .pulse { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  .fx svg .slide { transition: transform .7s cubic-bezier(.2,.8,.2,1); }
+  .fx svg .puff { animation: puff 2.4s linear infinite; }
+  @keyframes puff { from { transform: translate(0, 0) scale(.6); opacity: .8; } to { transform: translate(14px, -70px) scale(1.6); opacity: 0; } }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fx svg .draw { animation: none; stroke-dashoffset: 0; } .fx svg .bar { animation: none; }
+    .fx svg .pulse, .fx svg .puff { animation: none; } .fx svg .slide { transition: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #focus.anim { transition: none; } #focus.ready .rv { animation: none; opacity: 1; transform: none; }
+    #dim { transition: none; }
+  }
+  #bottom > .panel > svg { display: block; width: 100%; flex: 1; min-height: 0; }
+  .none { flex: 1; display: grid; place-items: center; color: var(--sub); font-size: 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 0 14px 8px; font-size: 10px; color: var(--sub); }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; background: var(--c); }
+  /* 실시간 수급: 큰 예비율 링 → 수요·공급 막대 → 예비력 줄을 카드 높이에 고르게 */
+  .rt { display: flex; flex-direction: column; justify-content: space-evenly; align-items: stretch;
+        padding: 0 16px 10px; flex: 1; min-height: 0; }
+  .rt .rt-gauge { display: flex; align-items: center; justify-content: center; gap: 10px; }
+  .rt .bar { padding: 2px 0 !important; }
+  .rt .bar .row { font-size: 12px; }
+  .rt .bar .row b { font-size: 14px; }
+  .rt .note { font-size: 11px; color: var(--sub); text-align: center; }
+  .opt { padding: 0 14px; font-size: 12px; color: var(--sub); }
+  .opt .big { font-size: 26px; font-weight: 800; line-height: 1.1; }
+  .opt .big small { font-size: 12px; font-weight: 600; margin-left: 6px; }
+  .opt .kv { padding: 3px 0; border-top: 1px solid var(--line); font-size: 12px; }
+  .opt .kv b { color: var(--text); }
+  .ok-mark { color: var(--ok); } .bad-mark { color: var(--bad); }
+  .cons { display: flex; flex-wrap: wrap; gap: 4px; padding-top: 4px; }
+  /* 최적화 결과: 왼쪽 반 = MILP(결정론), 오른쪽 반 = Two-Stage(확률). 카드 높이를 채운다 */
+  #opt { flex: 1; min-height: 0; padding: 0 10px 10px; }
+  #opt .opt-split { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; height: 100%; }
+  .opt-half { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 4px;
+              background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 9px;
+              overflow: hidden; white-space: nowrap; }
+  .opt-half .hd { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .opt-half .hd b { font-size: 12px; color: var(--text); }
+  .opt-half .lb { font-size: 10px; color: var(--sub); }
+  .opt-half .big { font-size: 25px; font-weight: 800; line-height: 1.05; letter-spacing: -.5px; }
+  .opt-half .badge { padding: 1px 6px; border-radius: 9px; font-size: 10px;
+                     font-weight: 700; vertical-align: middle; color: #15171a; background: var(--c); letter-spacing: 0; }
+  /* 달성 막대: 채운 길이 = 결과, 흰 세로선 = 목표 */
+  .opt-meter { position: relative; height: 6px; border-radius: 3px; background: var(--panel); margin: 5px 0 11px; }
+  .opt-meter i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--c);
+                 transition: width .6s cubic-bezier(.2,.8,.2,1); }
+  .opt-goal { position: absolute; top: -3px; width: 2px; height: 12px; background: #e8eaed; border-radius: 1px; }
+  .opt-goal em { position: absolute; top: 13px; left: 50%; transform: translateX(-50%); font-size: 9px;
+                 font-style: normal; color: var(--sub); white-space: nowrap; }
+  /* 비교 비용 두 줄: 짧을수록 싸다 */
+  .opt-cost { display: grid; grid-template-columns: 24px 1fr auto; align-items: center; gap: 2px 5px; font-size: 10px; }
+  .opt-cost span { color: var(--sub); }
+  .opt-cost s { display: block; height: 5px; border-radius: 3px; background: var(--c); text-decoration: none; }
+  .opt-cost b { color: var(--text); font-weight: 600; text-align: right; }
+  .opt-diff { font-size: 10px; color: var(--sub); border-top: 1px solid var(--line); padding-top: 4px;
+              overflow: hidden; text-overflow: ellipsis; }
+  .opt-diff b { color: var(--text); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">VPP 통합 관제</div>
+    <div class="meta" id="meta"></div>
+  </header>
+
+  <aside id="leftcol">
+    <div id="summary" class="panel"></div>
+    <div id="left" class="panel">
+      <div class="ph">위기 시나리오 <em>누르면 적용</em></div>
+      <div class="sep">이 시각에 적용했을 때 예비율 (계획 기준)</div>
+      <div id="list"></div>
+    </div>
+  </aside>
+
+  <main id="stage" class="panel">
+    <canvas id="c"></canvas>
+    <div id="labels"></div>
+    <div id="kpis"></div>
+    <div id="banner"></div>
+    <div id="controls">
+      <button id="play" title="시간 자동 재생">▶</button>
+      <div id="tline"><svg id="tsvg" viewBox="0 0 1000 44" preserveAspectRatio="none"></svg>
+        <input type="range" id="hour" min="0" max="23" step="any" value="0"><div class="ticks" id="tticks"></div></div>
+      <b id="hourVal"></b>
+      <div class="lg"><span><i style="background:#f5b942"></i>Warning</span><span><i style="background:#ff5d5d"></i>Critical</span>
+        <span><i style="background:#8b9099;height:2px"></i>수요</span></div>
+    </div>
+    <div id="err"></div>
+  </main>
+
+  <aside id="right">
+    <div class="panel">
+      <div class="ph">예비율 <em>계획 기준</em></div>
+      <div class="gauge">
+        <svg width="112" height="112" viewBox="0 0 112 112">
+          <circle cx="56" cy="56" r="44" fill="none" stroke="#262a2f" stroke-width="11"/>
+          <circle id="arc" cx="56" cy="56" r="44" fill="none" stroke="#19e6c1" stroke-width="11"
+                  stroke-linecap="round" transform="rotate(-90 56 56)" stroke-dasharray="0 999"
+                  style="transition: stroke-dasharray .6s, stroke .6s"/>
+          <g id="ticks"></g>
+          <text id="rText" x="56" y="60" text-anchor="middle" fill="#e8eaed" font-size="20" font-weight="700"></text>
+          <text id="rLevel" x="56" y="78" text-anchor="middle" fill="#8b9099" font-size="10"></text>
+        </svg>
+        <div class="txt" id="rInfo"></div>
+      </div>
+    </div>
+    <div class="panel" id="mix" data-focus="mix">
+      <div class="ph">공급 구성 <em>싼 순서 = 켜는 순서</em></div>
+      <div class="kv"><span>막대 = 출력 / 설비용량</span></div>
+      <div id="bars"></div>
+    </div>
+  </aside>
+
+  <section id="bottom">
+    <div class="panel" data-focus="realtime"><div class="ph">실시간 전력 수급 <em id="rtTime"></em></div><div id="rt" class="rt"></div></div>
+    <div class="panel" data-focus="merit"><div class="ph">Merit Order 스택 <em>연료비 순 · 계획</em></div>
+      <svg viewBox="0 0 420 150" id="msvg" preserveAspectRatio="none"></svg><div class="legend" id="mleg"></div></div>
+    <div class="panel" data-focus="ess"><div class="ph">ESS 충·방전 <em id="essHead"></em></div>
+      <svg viewBox="0 0 330 150" id="esvg" preserveAspectRatio="none"></svg><div class="legend" id="eleg"></div></div>
+    <div class="panel" id="carbon" data-focus="carbon"><div class="ph">탄소 배출 추이 <em id="co2Now"></em></div>
+      <svg viewBox="0 0 250 150" id="csvg" preserveAspectRatio="none"></svg></div>
+    <div class="panel" data-focus="opt"><div class="ph">최적화 결과 <em>MILP · Two-Stage</em></div><div class="opt" id="opt"></div></div>
+  </section>
+</div>
+<div id="dim"></div>
+<section id="focus" class="panel"><header id="focusHead"></header><div id="focusBody"></div></section>
+
+<!-- three.js r128 + OrbitControls: 인터넷 없이도 뜨도록 page_vpp_view.scene_template 이 vendor/ 파일을 끼워 넣는다 -->
+<script>/*__VENDOR:three.min.js__*/</script>
+<script>/*__VENDOR:OrbitControls.js__*/</script>
+<script>
+const VIEW = __DATA__;
+const ok = VIEW.status === "ok";
+const HRS = VIEW.hours || [];
+const LEVEL_COLOR = { ok: "#19e6c1", warn: "#f5b942", critical: "#ff5d5d", none: "#5b6068" };
+const LEVEL_TEXT = { ok: "정상", warn: "Warning", critical: "Critical", none: "-" };
+const RING_MAX = 30;  // 링 한 바퀴 = 예비율 30%
+// 발전원 색 (Two-Stage 탭·app.py 와 같다)
+const COLOR = { 원자력: "#a78bfa", 석탄: "#64748b", LNG: "#fb923c", 수력: "#3b82f6", 태양광: "#facc15", 풍력: "#2dd4bf", ESS: "#f472b6" };
+const GROUP = { 원자력: "nuclear", 석탄: "coal", LNG: "lng", 수력: "hydro" };
+const RENEW = { 태양광: "solar", 풍력: "wind" };
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 1) => v == null ? "-" : v.toFixed(d);
+const gw = (mw) => mw == null ? "-" : (mw / 1000).toFixed(1) + " GW";
+// 시간이 바뀔 때 흘러가듯 바뀌는 숫자 칸: 화면을 다시 그려도 key 로 이전 값을 기억해 거기서부터 움직인다
+const fmtN = (v, d) => v.toLocaleString("ko-KR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const nm = (key, v, d = 1, unit = "") => v == null || !isFinite(v) ? "-"
+  : `<span class="tnum" data-k="${key}" data-to="${v}" data-d="${d}">${fmtN(v, d)}</span>${unit}`;
+const gwN = (key, mw) => mw == null ? "-" : nm(key, mw / 1000, 1, " GW");
+const NUMS = {}, MARKS = {};
+function animateNums(root) {
+  root.querySelectorAll(".tnum[data-k]").forEach(el => {
+    const k = el.dataset.k, to = +el.dataset.to, d = +el.dataset.d, prev = NUMS[k];
+    NUMS[k] = to;
+    if (prev == null || prev === to) return;
+    el.dataset.v = prev;
+    tween(el, to, v => fmtN(v, d), 600);
+  });
+}
+// 다시 그린 시각 선·점(data-slide)을 이전 자리에서 새 자리로 미끄러지게 (SVG 사용자 좌표)
+function slideMarks(root) {
+  root.querySelectorAll("[data-slide]").forEach(el => {
+    const k = el.dataset.slide, x = +el.dataset.x, y = +(el.dataset.y || 0), p = MARKS[k];
+    MARKS[k] = { x, y };
+    if (!p || REDUCED || (p.x === x && p.y === y)) return;
+    el.style.transition = "none";
+    el.style.transform = `translate(${p.x - x}px, ${p.y - y}px)`;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      el.style.transition = "transform .6s cubic-bezier(.2,.8,.2,1)"; el.style.transform = "none";
+    }));
+  });
+}
+const shortName = (n) => n.split(" (")[0];
+const groups = {};
+(VIEW.groups || []).forEach(g => { groups[g.code] = g; });
+
+// 3D 장면이 시각·위기가 바뀔 때마다 받는다: f(state)
+window.vppHooks = [];
+// trip = 사용자가 클릭해 고른 탈락 발전소 (없으면 그 시각 기본값)
+const state = { h: ok ? VIEW.now_hour : 0, crisis: null, trip: null };
+const CODE_NAME = { nuclear: "원자력", coal: "석탄", lng: "LNG", hydro: "수력" };
+
+// 지금 보이는 수요·공급 능력·예비율 (위기를 골랐으면 그 시나리오 값. 계산은 Python 이 했다)
+function current(h, crisis = state.crisis) {
+  const hour = HRS[h];
+  if (crisis == null) return { pct: hour.reserve_pct, level: hour.level, demand: hour.demand_mw, cap: hour.cap_mw };
+  const c = hour.crisis[crisis];
+  return { pct: c.reserve_pct, level: c.level, demand: c.demand_mw, cap: c.cap_mw };
+}
+
+// 발전원별 그 시각 출력·설비·가동. ESS 는 방전(+)만 공급으로 본다
+// 지금 고른 위기의 연출 값 (crisis_effects: kind = heat | outage | ramp). 평시면 null
+const effect = () => state.crisis == null ? null : (VIEW.crisis_effects || [])[state.crisis] || null;
+// 발전소 탈락 대상: 사용자가 고른 발전소가 그 시각 가동 중이면 그것, 아니면 그 시각 기본값
+// (trip_default = 출력이 가장 큰 가동 발전원). 과제는 "1,400MW 탈락" 만 정하고 발전소는 정하지 않는다
+function tripName(h) {
+  const g = state.trip && groups[GROUP[state.trip]];
+  if (g && g.on[h] > 0) return state.trip;
+  const d = HRS[h] && HRS[h].trip_default;
+  return d ? CODE_NAME[d] : null;
+}
+const canTrip = (name, h) => { const g = GROUP[name] && groups[GROUP[name]]; return !!(g && g.on[h] > 0); };
+// withCrisis 면 위기를 반영한다: 탈락 = 고른 발전소에서 설정 MW 만큼 빠짐 (가동 기수는 그대로), 램프다운 = 태양광 x 배수.
+// Merit Order 스택은 계획 그대로 보여 주려고 withCrisis = false 로 부른다
+function supply(name, h, withCrisis = true) {
+  const hour = HRS[h], fx = withCrisis ? effect() : null;
+  if (GROUP[name]) {
+    const g = groups[GROUP[name]];
+    if (!g) return { mw: 0, cap: 0, on: 0, units: 0 };
+    const s = { mw: g.mw[h], cap: g.capacity_mw, on: g.on[h], units: g.units_total };
+    if (fx && fx.kind === "outage" && name === tripName(h) && s.on > 0) {
+      s.mw = Math.max(0, s.mw + fx.capacity_delta_mw); s.tripped = -fx.capacity_delta_mw;
+    }
+    return s;
+  }
+  if (RENEW[name]) {
+    let mw = hour[RENEW[name] + "_mw"];
+    if (fx && fx.kind === "ramp" && name === "태양광" && mw != null) { mw *= fx.solar_mult; }
+    return { mw, cap: VIEW.renew_capacity_mw[RENEW[name]], renew: true, cut: !!(fx && fx.kind === "ramp" && name === "태양광") };
+  }
+  return { mw: hour.ess_mw, cap: VIEW.ess_power_mw, ess: true };
+}
+// 연료비 순서: 재생(0원) → MILP merit_order 순위 → ESS
+function order() {
+  const rank = n => GROUP[n] ? Math.min(...Object.values((groups[GROUP[n]] || {}).ranks || { x: 99 })) : RENEW[n] ? 0 : 100;
+  return ["태양광", "풍력", "원자력", "석탄", "LNG", "수력", "ESS"].sort((a, b) => rank(a) - rank(b));
+}
+
+function renderSummary() {
+  const h = state.h;
+  if (!ok) { $("summary").innerHTML = `<div class="ph">지금 상태</div><div class="sub">급전 계획이 없습니다</div>`; return; }
+  const cur = current(h), c = LEVEL_COLOR[cur.level];
+  const name = state.crisis == null ? "평시" : shortName(VIEW.crisis_names[state.crisis]);
+  const s = VIEW.saving_pct;
+  $("summary").innerHTML = `<div class="ph">지금 상태</div><div class="sub">${VIEW.plan_day} ${h}시 계획 · ${name}</div>
+    <div class="card" style="--c:${c}"><div class="tag">● 예비율 ${LEVEL_TEXT[cur.level]}</div>
+      <div class="num">${nm("sum-pct", cur.pct)}%</div><div class="nm">Warning 7% 미만 · Critical 5% 미만</div></div>
+    <div class="card" style="--c:${s >= 0 ? "#19e6c1" : "#f5b942"}"><div class="tag">₩ 비용 절감 (규칙 대비)</div>
+      <div class="num">${fmt(s)}%</div><div class="nm">싼 발전원부터 켜는 MILP 계획</div></div>`;
+}
+
+function renderList() {
+  const items = [null, ...(VIEW.crisis_names || []).map((_, i) => i)];
+  $("list").innerHTML = items.map(i => {
+    const icon = { heat: "☀", outage: "⚠", ramp: "☁" }[i == null ? "" : ((VIEW.crisis_effects || [])[i] || {}).kind] || "●";
+    const name = `${icon} ${i == null ? "평시" : shortName(VIEW.crisis_names[i])}`;
+    let full = i == null ? "위기 없이 계획 그대로" : VIEW.crisis_names[i].replace(/^[^(]*\(|\)$/g, "");
+    if (ok && i != null && (VIEW.crisis_effects || [])[i] && VIEW.crisis_effects[i].kind === "outage")
+      full += ` · ${tripName(state.h) || "가동 발전소 없음"}`;
+    if (!ok) return `<div class="item dis"><div class="top"><span class="nm">${name}</span><span class="v">-</span></div><div class="d">${full}</div></div>`;
+    const cur = current(state.h, i), c = LEVEL_COLOR[cur.level];
+    return `<div class="item ${state.crisis === i ? "sel" : ""}" data-i="${i == null ? "" : i}">
+      <div class="top"><span class="nm">${name}</span><span class="v" style="color:${c}">${nm(`list-${i}`, cur.pct)}%<span class="chip" style="--c:${c}">${LEVEL_TEXT[cur.level]}</span></span></div>
+      <div class="d">${full}</div></div>`;
+  }).join("");
+  $("list").querySelectorAll(".item:not(.dis)").forEach(el => el.addEventListener("click", () => {
+    state.crisis = el.dataset.i === "" ? null : +el.dataset.i;
+    update();
+  }));
+}
+
+// 3D 왼쪽 아래 카드. 위기를 고르면 그 위기의 예비율을 크게 + 실제 값을 넣은 계산식
+// (식에는 MW 를 그대로 쓴다 — GW 로 반올림하면 보이는 숫자로 다시 계산한 % 가 달라진다)
+function renderBanner(h, cur) {
+  const b = $("banner"), fxb = effect();
+  if (state.crisis == null) {
+    b.className = ""; b.style.removeProperty("--c");
+    b.innerHTML = `평시<small>${VIEW.plan_day} ${h}시 · 예비율 ${nm("ban-pct", cur.pct)}% ${LEVEL_TEXT[cur.level]}</small>`;
+    return;
+  }
+  const c = HRS[h].crisis[state.crisis], col = LEVEL_COLOR[c.level];
+  const name = fxb && fxb.kind === "outage"
+    ? `${tripName(h) || "-"} ${(-fxb.capacity_delta_mw).toLocaleString("ko-KR")}MW 탈락`
+    : shortName(VIEW.crisis_names[state.crisis]);
+  const hint = fxb && fxb.kind === "outage" ? " · 다른 발전소를 누르면 바꿉니다" : "";
+  const mw = (v) => v == null ? "-" : `${Math.round(v).toLocaleString("ko-KR")} MW`;
+  b.className = "crisis"; b.style.setProperty("--c", col);
+  b.innerHTML = `<div class="bt">${name}</div>
+    <div class="bp">${nm("ban-pct", c.reserve_pct)}%<small>${LEVEL_TEXT[c.level]}</small></div>
+    <div class="bf">예비율 = (공급 능력′ − 발전기 부하′) ÷ 발전기 부하′<br>
+      <span class="op">= (${mw(c.cap_mw)} − ${mw(c.load_mw)}) ÷ ${mw(c.load_mw)} =</span>
+      <b style="color:${col}">${fmt(c.reserve_pct)}% ${LEVEL_TEXT[c.level]}</b></div>
+    <small>${VIEW.plan_day} ${h}시 · 발전기 부하 = 수요 − ESS 방전(+충전) − 부하차단${hint}</small>`;
+}
+
+// 시간 바 배경: 수요 곡선(위기를 고르면 그 위기의 수요) · 예비율 Warning·Critical 시간대 띠
+function renderTimeline() {
+  const n = HRS.length;
+  if (!ok || n < 2) { $("tsvg").innerHTML = ""; $("tticks").innerHTML = ""; return; }
+  const X = i => i / (n - 1) * 1000, w = 1000 / (n - 1);
+  const vals = HRS.map((_, i) => current(i).demand), good = vals.filter(v => v != null);
+  const lo = Math.min(...good), hi = Math.max(...good), Y = v => 34 - 28 * (v - lo) / ((hi - lo) || 1);
+  let s = "";
+  HRS.forEach((_, i) => {  // 경보 시간대 띠 (바닥)
+    const lv = current(i).level;
+    if (lv === "warn" || lv === "critical")
+      s += `<rect x="${X(i) - w / 2}" y="38" width="${w}" height="6" fill="${LEVEL_COLOR[lv]}" opacity=".9"/>` +
+        `<rect x="${X(i) - w / 2}" y="0" width="${w}" height="38" fill="${LEVEL_COLOR[lv]}" opacity=".07"/>`;
+  });
+  const pts = vals.map((v, i) => v == null ? null : `${X(i)},${Y(v)}`).filter(Boolean).join(" ");
+  s += `<polygon points="0,38 ${pts} 1000,38" fill="#8b9099" opacity=".12"/>` +
+    `<polyline points="${pts}" fill="none" stroke="#8b9099" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`;
+  $("tsvg").innerHTML = s;
+  $("tticks").innerHTML = HRS.map((_, i) => i % 3 === 0 || i === n - 1
+    ? `<span style="left:${i / (n - 1) * 100}%">${i}시</span>` : "").join("");
+}
+
+function renderPanels() {
+  const h = state.h;
+  $("hourVal").textContent = `${h}시`;
+  const meta = [];
+  if (ok) {
+    const cur = current(h);
+    meta.push(`<span>${VIEW.plan_day} 계획</span>`);
+    if (cur.level === "warn" || cur.level === "critical")
+      meta.push(`<span class="chip" style="--c:${LEVEL_COLOR[cur.level]}">예비율 ${LEVEL_TEXT[cur.level]}</span>`);
+    if (VIEW.demand_source !== "forecast") meta.push(`<span class="chip" style="--c:#8b9099">예측 수요 아님</span>`);
+    if (HRS[h].solar_mw == null) meta.push(`<span class="chip" style="--c:#8b9099">이 시각 태양광·풍력 예측 없음</span>`);
+  } else meta.push("<span>계획 없음</span>");
+  $("meta").innerHTML = meta.join("");
+
+  const kpi = (ic, label, value) => `<div class="kpi"><span class="ic">${ic}</span><div><small>${label}</small><b>${value}</b></div></div>`;
+  if (!ok) {
+    $("kpis").innerHTML = kpi("⚡", "수요", "-") + kpi("◎", "공급 능력", "-") + kpi("₩", "SMP · 실측", "-") + kpi("CO₂", "탄소", "-");
+    $("banner").innerHTML = `계획 없음<small>dispatch_api 응답 없음</small>`;
+    $("arc").setAttribute("stroke", "none");
+    $("rText").textContent = "-"; $("rLevel").textContent = ""; $("rInfo").innerHTML = "";
+    $("bars").innerHTML = "";
+    renderBottom();
+    return;
+  }
+  const hour = HRS[h], cur = current(h);
+  const on = Object.values(groups).reduce((t, g) => t + g.on[h], 0), units = Object.values(groups).reduce((t, g) => t + g.units_total, 0);
+  $("kpis").innerHTML =
+    kpi("⚡", "수요", gwN("kpi-dem", cur.demand)) +
+    kpi("◎", "공급 능력 (켜 둔 발전기)", gwN("kpi-cap", cur.cap)) +
+    kpi("₩", "SMP · 실측", VIEW.smp == null ? "-" : `${fmt(VIEW.smp)} 원/kWh`) +
+    kpi("▣", "켜진 발전기", `${nm("kpi-on", on, 0)}/${units}기`) +
+    kpi("CO₂", "탄소 (이 시각)", nm("kpi-co2", hour.co2_t, 0, " t"));
+  renderBanner(h, cur);
+
+  // 예비율 링: 5%·7% 눈금, 색 = 알람 단계
+  const C = 2 * Math.PI * 44, v = Math.max(0, cur.pct || 0);
+  $("arc").setAttribute("stroke-dasharray", `${C * Math.min(1, v / RING_MAX)} 999`);
+  $("arc").setAttribute("stroke", LEVEL_COLOR[cur.level]);
+  $("ticks").innerHTML = [[5, "#ff5d5d"], [7, "#f5b942"]].map(([p, col]) => {
+    const a = -Math.PI / 2 + 2 * Math.PI * p / RING_MAX;
+    return `<line x1="${56 + 38 * Math.cos(a)}" y1="${56 + 38 * Math.sin(a)}" x2="${56 + 50 * Math.cos(a)}" y2="${56 + 50 * Math.sin(a)}" stroke="${col}" stroke-width="2"/>`;
+  }).join("");
+  tween($("rText"), cur.pct, v => `${fmt(v)}%`, 600);
+  $("rLevel").textContent = LEVEL_TEXT[cur.level];
+  $("rLevel").setAttribute("fill", LEVEL_COLOR[cur.level]);
+  $("rInfo").innerHTML = `수요 <b>${gwN("ri-dem", cur.demand)}</b><br>공급 능력 <b>${gwN("ri-cap", cur.cap)}</b><br>` +
+    `<span style="color:${LEVEL_COLOR[cur.level]}">${cur.level === "ok" ? "여유 있음" : cur.level === "warn" ? "빠듯함" : cur.level === "critical" ? "위험" : ""}</span>`;
+
+  // 공급 구성: 싼 순서로 번호. 3D 배터리와 같은 값 (출력 / 설비용량)
+  $("bars").innerHTML = order().map((n, i) => {
+    const s = supply(n, h);
+    const mw = s.ess ? Math.max(0, s.mw || 0) : s.mw;
+    const ratio = s.cap && mw != null ? mw / s.cap : 0;
+    // 3D 칩이 없어져서 위기 표시(탈락·구름)와 재생 0 사유를 여기서 보여 준다
+    const badge = s.tripped ? ` <span class="chip" style="--c:#ff5d5d;margin-left:4px">${s.tripped.toLocaleString("ko-KR")}MW 탈락</span>`
+      : s.cut && mw != null ? ` <span class="chip" style="--c:#ff5d5d;margin-left:4px">구름 −${Math.round((1 - effect().solar_mult) * 100)}%</span>` : "";
+    const sub = (s.ess ? (s.mw > 1 ? "방전" : s.mw < -1 ? `충전 ${gw(-s.mw)}` : "대기")
+      : s.renew ? (mw != null && mw < 1 ? (n === "태양광" ? "해 없음" : "바람 없음") : "") : `${s.on}/${s.units}기`) + badge;
+    const right = mw == null ? "예측 없음" : `${gwN(`bar-${n}`, mw)}${s.cap ? ` (${nm(`barp-${n}`, ratio * 100, 0)}%)` : ""}`;
+    return `<div class="bar"><div class="row"><span><span class="no" style="--c:${COLOR[n]}">${i + 1}</span>${n}<small>${sub}</small></span><b>${right}</b></div>
+      <div class="track"><div class="fill" style="--c:${COLOR[n]};width:${Math.min(100, ratio * 100)}%"></div></div></div>`;
+  }).join("") + (() => {
+    // VPP 관제센터 총 공급 = 발전원 출력 합 + ESS 방전 (3D 관제센터로 모이는 전력). 막대 = 수요를 채운 정도
+    const total = order().reduce((a, n) => a + Math.max(0, supply(n, h).mw || 0), 0);
+    const need = cur.demand + renewMw(HRS[h]), c = LEVEL_COLOR[cur.level];
+    const pct = need ? total / need * 100 : 0;
+    return `<div class="bar total"><div class="row"><span><span class="no" style="--c:${c}">Σ</span>VPP 관제센터 총 공급<small>수요 ${gw(need)}</small></span>
+      <b>${gwN("bar-total", total)}</b></div>
+      <div class="track"><div class="fill" style="--c:${c};width:${Math.min(100, pct)}%"></div></div></div>`;
+  })();
+
+  // 탄소 24시간 추이 + 지금 시각
+  const vals = HRS.map(x => x.co2_t), good = vals.filter(x => x != null);
+  $("co2Now").innerHTML = hour.co2_t == null ? "" : `${h}시 ${nm("co2-now", hour.co2_t, 0)} tCO₂`;
+  renderBottom();
+  if (!good.length) { $("csvg").innerHTML = ""; return; }
+  const lo = Math.min(...good), hi = Math.max(...good);
+  const X = i => 14 + i * (222 / Math.max(1, vals.length - 1)), Y = x => 130 - ((x - lo) / ((hi - lo) || 1)) * 100;
+  const pts = vals.map((x, i) => x == null ? null : `${X(i)},${Y(x)}`).filter(Boolean).join(" ");
+  $("csvg").innerHTML = `<polygon points="${X(0)},132 ${pts} ${X(vals.length - 1)},132" fill="#19e6c1" opacity=".12"/>` +
+    `<text x="14" y="146" font-size="9" fill="#8b9099">0시</text><text x="236" y="146" font-size="9" fill="#8b9099" text-anchor="end">${vals.length - 1}시</text>` +
+    `<polyline points="${pts}" fill="none" stroke="#19e6c1" stroke-width="1.8"/>` +
+    (hour.co2_t == null ? "" : `<circle data-slide="c-now" data-x="${X(h)}" data-y="${Y(hour.co2_t)}" cx="${X(h)}" cy="${Y(hour.co2_t)}" r="4" fill="#e8eaed" stroke="#19e6c1" stroke-width="2"/>`);
+}
+
+const eok = (won) => won == null ? "-" : Math.round(won / 1e8).toLocaleString("ko-KR") + "억원";
+const eok2 = (won) => won == null ? "-"
+  : (won / 1e8).toLocaleString("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + "억원";
+const mark = (good) => good ? `<span class="ok-mark">✓</span>` : `<span class="bad-mark">✗</span>`;
+const none = (msg) => `<div class="none">${msg}</div>`;
+
+// 최적화 결과 반쪽: 큰 % + 달성 배지 → 목표선 있는 달성 막대 → 비교 비용 두 줄 → 차액
+function optHalf({ cls, name, label, pct, ok, goal, base, mine }) {
+  const has = pct != null, c = !has ? "#8b9099" : ok ? "#19e6c1" : "#f5b942";
+  const max = Math.max((goal || 0) * 2, has ? pct * 1.15 : 0, 1);
+  const top = Math.max(base[1] || 0, mine[1] || 0) || 1;
+  const costs = base[1] == null || mine[1] == null ? `<div class="lb">비용 계산 결과 없음</div>`
+    : `<div class="opt-cost"><span>${base[0]}</span><s style="--c:#5b6270;width:${base[1] / top * 100}%"></s><b>${eok(base[1])}</b>
+         <span>${mine[0]}</span><s style="--c:${c};width:${mine[1] / top * 100}%"></s><b>${eok(mine[1])}</b></div>
+       <div class="opt-diff"><b>${eok(Math.abs(base[1] - mine[1]))}</b> ${base[1] >= mine[1] ? "절감" : "증가"}</div>`;
+  return `<div class="opt-half ${cls}">
+    <div class="hd"><b>${name}</b>${has ? `<span class="badge" style="--c:${c}">${ok ? "달성" : "미달"}</span>` : ""}</div>
+    <div><div class="lb">${label}</div>
+      <div class="big" style="color:${c}">${has ? `${fmt(pct)}%` : "-"}</div>
+      <div class="opt-meter" style="--c:${c}"><i style="width:${has ? Math.min(100, pct / max * 100) : 0}%"></i>
+        <div class="opt-goal" style="left:${goal / max * 100}%"><em>목표 ${goal}%</em></div></div></div>
+    ${costs}</div>`;
+}
+
+function renderBottom() {
+  const h = state.h, T = VIEW.targets || {};
+  // ① 실시간 전력 수급 (collector 실측. 통합 관제와 같은 값): 예비율 링 + 수요·공급 능력 막대 (빗금 = 예비력)
+  const rt = VIEW.realtime;
+  $("rtTime").textContent = rt ? `실측 ${rt.time}` : "";
+  if (!rt) $("rt").innerHTML = none("collector 응답 없음");
+  else {
+    const c = LEVEL_COLOR[rt.level], top = 110000;
+    const bar = (label, mw, stripeFrom) => {
+      const solid = stripeFrom == null ? mw : stripeFrom;
+      const stripe = stripeFrom == null ? "" : `<div style="position:absolute;top:0;bottom:0;left:${solid / top * 100}%;` +
+        `width:${Math.max(0, (mw - solid) / top * 100)}%;background:repeating-linear-gradient(135deg,#19e6c1 0 2px,transparent 2px 5px)"></div>`;
+      return `<div class="bar" style="padding:3px 0"><div class="row"><span>${label}</span><b>${gw(mw)}</b></div>` +
+        `<div class="track" style="height:9px;position:relative"><div style="height:100%;background:#19e6c1;opacity:.85;width:${Math.min(100, solid / top * 100)}%"></div>${stripe}</div></div>`;
+    };
+    $("rt").innerHTML = `<div class="rt-gauge">${gaugeSvg("rtCardGauge", rt.reserve_pct, rt.level, 196)}</div>
+      <div>${bar("전력 수요", rt.demand_mw)}${bar("공급 능력", rt.supply_mw, rt.demand_mw)}</div>
+      <div class="note">빗금 = 예비력 ${gw(rt.supply_mw - rt.demand_mw)}</div>`;
+  }
+  if (!ok) {
+    ["msvg", "esvg", "csvg"].forEach(id => { $(id).innerHTML = `<text x="50%" y="50%" text-anchor="middle" font-size="11" fill="#8b9099">급전 계획 없음</text>`; });
+    $("mleg").innerHTML = ""; $("eleg").innerHTML = "";
+    $("essHead").textContent = ""; $("co2Now").textContent = "";
+    $("opt").innerHTML = none("급전 계획 없음");
+    return;
+  }
+  // ② Merit Order 스택: 시간별 발전원 출력을 연료비 순(아래부터)으로 쌓고 수요선을 그린다
+  const names = order().filter(nm => nm !== "ESS");
+  const n = HRS.length, x0 = 26, x1 = 414, y0 = 132, y1 = 8;
+  const rows = HRS.map((_, i) => names.map(nm => Math.max(0, supply(nm, i, false).mw || 0)));
+  const ess = HRS.map(x => Math.max(0, x.ess_mw || 0));
+  const dem = HRS.map(x => x.demand_mw + (x.solar_mw || 0) + (x.wind_mw || 0));
+  const top = Math.max(...rows.map((r, i) => r.reduce((a, b) => a + b, 0) + ess[i]), ...dem) * 1.06;
+  const X = i => x0 + (x1 - x0) * i / Math.max(1, n - 1), Y = v => y0 - (y0 - y1) * v / top;
+  let s = "", base = HRS.map(() => 0);
+  [...names, "ESS"].forEach((nm, k) => {
+    const val = nm === "ESS" ? ess : rows.map(r => r[k]);
+    const upper = base.map((b, i) => b + val[i]);
+    const pts = upper.map((u, i) => `${X(i)},${Y(u)}`).concat(base.map((b, i) => `${X(i)},${Y(b)}`).reverse());
+    s += `<polygon points="${pts.join(" ")}" fill="${COLOR[nm]}" opacity=".85"/>`;
+    base = upper;
+  });
+  s += `<polyline points="${dem.map((d, i) => `${X(i)},${Y(d)}`).join(" ")}" fill="none" stroke="#e8eaed" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+  s += `<line data-slide="m-now" data-x="${X(h)}" x1="${X(h)}" y1="${y1}" x2="${X(h)}" y2="${y0}" stroke="#19e6c1" stroke-width="1.4"/>`;
+  [0, top / 2].forEach(v => { s += `<text x="${x0 - 4}" y="${Y(v) + 3}" font-size="8" fill="#8b9099" text-anchor="end">${Math.round(v / 1000)}</text>`; });
+  s += `<text x="${x0 - 4}" y="${y1 + 6}" font-size="8" fill="#8b9099" text-anchor="end">GW</text>`;
+  s += `<text x="${X(0)}" y="146" font-size="8" fill="#8b9099">0시</text><text x="${X(n - 1)}" y="146" font-size="8" fill="#8b9099" text-anchor="end">${n - 1}시</text>`;
+  $("msvg").innerHTML = s;
+  $("mleg").innerHTML = [...names, "ESS"].map((nm, i) => `<span><i style="--c:${COLOR[nm]}"></i>${i + 1} ${nm}</span>`).join("") +
+    `<span>┅ 수요</span>`;
+  // ③ ESS 충·방전 (peak_shaving 계획. 통합 관제 ESS 카드와 같은 호출): 방전 위·충전 아래 + SoC, 피크 감소율 vs 기준
+  const ep = VIEW.ess_plan;
+  if (!ep) { $("esvg").innerHTML = ""; $("eleg").innerHTML = ""; $("essHead").textContent = "계획 없음"; }
+  else {
+    $("essHead").innerHTML = `피크 감소 ${fmt(ep.cut_pct)}% ${mark(ep.ok)}`;
+    const m = ep.ess_mw.length, mx = Math.max(1, ...ep.ess_mw.map(v => Math.abs(v || 0)));
+    const ex = i => 26 + (304 - 26) * (i + .5) / m, mid = 70, bw = (304 - 26) / m * .7;
+    let e = `<line x1="26" y1="${mid}" x2="304" y2="${mid}" stroke="#3a3f46"/>`;
+    ep.ess_mw.forEach((v, i) => {
+      const hgt = Math.abs(v || 0) / mx * 56;
+      e += `<rect x="${ex(i) - bw / 2}" y="${v > 0 ? mid - hgt : mid}" width="${bw}" height="${hgt}" fill="${v > 0 ? "#19e6c1" : "#f472b6"}" opacity=".85"/>`;
+    });
+    if (ep.soc_pct.length) e += `<polyline points="${ep.soc_pct.map((v, i) => `${ex(i)},${130 - (v || 0) * 1.16}`).join(" ")}" fill="none" stroke="#f5b942" stroke-width="1.5"/>`;
+    e += `<text x="22" y="${mid - 48}" font-size="8" fill="#8b9099" text-anchor="end">방전</text><text x="22" y="${mid + 54}" font-size="8" fill="#8b9099" text-anchor="end">충전</text>`;
+    e += `<text x="${ex(0)}" y="146" font-size="8" fill="#8b9099" text-anchor="middle">0시</text><text x="${ex(m - 1)}" y="146" font-size="8" fill="#8b9099" text-anchor="middle">${m - 1}시</text>`;
+    $("esvg").innerHTML = e;
+    $("eleg").innerHTML = `<span><i style="--c:#19e6c1"></i>방전</span><span><i style="--c:#f472b6"></i>충전</span><span><i style="--c:#f5b942"></i>SoC</span>` +
+      `<span>최대 부하 ${gw(ep.before_mw)} → ${gw(ep.after_mw)} (기준 ${T.ess_peak_cut_pct}% 이상)</span>`;
+  }
+  // ⑤ 최적화 결과: 왼쪽 반 MILP(비용 절감률) · 오른쪽 반 Two-Stage(VSS)
+  const o = VIEW.optimization;
+  const vssOk = o.vss_pct != null;
+  $("opt").innerHTML = `<div class="opt-split">
+    ${optHalf({ cls: "milp", name: "MILP", label: "비용 절감률", pct: o.saving_pct,
+                ok: o.saving_ok, goal: T.milp_saving_pct, base: ["규칙", o.rule_cost_won], mine: ["MILP", o.milp_cost_won] })}
+    ${optHalf({ cls: "ts", name: "Two-Stage", label: "VSS", pct: vssOk ? o.vss_pct : null,
+                ok: o.vss_ok, goal: T.vss_pct, base: ["EEV", o.eev_won], mine: ["RP", o.rp_won] })}
+  </div>`;
+}
+
+// ── 카드 확대(드릴다운) 공통 틀 ───────────────────────────────────────────
+const REDUCED = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const FOCUS_TITLE = { realtime: "실시간 전력 수급", merit: "Merit Order 스택", ess: "ESS 충·방전",
+                      carbon: "탄소 배출", opt: "최적화 결과", mix: "공급 구성" };
+// gen = 열고 닫을 때마다 1 씩: 전환(430·450ms) 중에 다른 동작이 오면 늦게 도는 타이머가 아무것도 하지 않게
+const focus = { kind: null, from: null, gen: 0, tOpen: 0, tClose: 0 };
+// 카드별 확대 내용: FOCUS[kind](body, state, first). first = 처음 열 때(차례로 등장), 아니면 값만 이동
+const FOCUS = {
+  realtime: (b, st, first) => stub(b, first), merit: (b, st, first) => stub(b, first),
+  ess: (b, st, first) => stub(b, first), carbon: (b, st, first) => stub(b, first),
+  opt: (b, st, first) => stub(b, first), mix: (b, st, first) => stub(b, first),
+};
+function stub(b, first) { if (first) b.innerHTML = `<div class="rv" style="--i:0">준비 중</div>`; }
+
+// 숫자를 지금 값에서 목표 값으로 부드럽게 (처음엔 0 에서). 움직임 줄이기면 바로
+function tween(el, to, fmtFn, ms = 650) {
+  if (!el) return;
+  if (to == null || !isFinite(to)) { el.textContent = "-"; el.dataset.v = ""; return; }
+  const from = el.dataset.v === undefined || el.dataset.v === "" ? 0 : +el.dataset.v;
+  el.dataset.v = to;
+  if (REDUCED || from === to) { el.textContent = fmtFn(to); return; }
+  const t0 = performance.now();
+  const step = () => {  // 진행률은 t0 와 같은 시계로, 0~1 로 묶는다 (rAF 시각은 기준이 다를 수 있다)
+    const k = Math.max(0, Math.min(1, (performance.now() - t0) / ms)), e = 1 - Math.pow(1 - k, 3);
+    el.textContent = fmtFn(from + (to - from) * e);
+    if (k < 1 && +el.dataset.v === to) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// 확대 패널 자리: 가운데 열의 3D 장면 + 그 아래 줄
+function focusRect() {
+  const s = $("stage").getBoundingClientRect(), b = $("bottom").getBoundingClientRect();
+  return { left: s.left + scrollX, top: s.top + scrollY, width: s.width, height: b.bottom - s.top };
+}
+function placeFocus(r) {
+  const f = $("focus");
+  Object.assign(f.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+}
+// 패널을 출발 카드(r) 자리처럼 보이게 하는 transform
+function flipFrom(r, to) {
+  return `translate(${r.left + scrollX - to.left}px, ${r.top + scrollY - to.top}px) scale(${r.width / to.width}, ${r.height / to.height})`;
+}
+function renderFocusHead() {
+  if (!focus.kind) return;
+  const fixedPlan = state.crisis != null && focus.kind !== "realtime";
+  const when = focus.kind === "realtime" ? (VIEW.realtime ? `실측 ${VIEW.realtime.time}` : "")
+    : ok ? `${VIEW.plan_day} ${state.h}시 계획` : "";
+  $("focusHead").innerHTML = `${FOCUS_TITLE[focus.kind]}<span class="when">${when}</span>` +
+    (fixedPlan ? `<span class="chip" style="--c:#f5b942">계획 기준 · 위기 미반영</span>` : "") +
+    `<button class="x" title="닫기 (ESC)">✕</button>`;
+  $("focusHead").querySelector(".x").addEventListener("click", closeFocus);
+}
+function openFocus(kind, fromEl) {
+  if (!ok && kind !== "realtime") return;  // 계획이 없으면 실측 수급만 열 수 있다
+  const f = $("focus"), body = $("focusBody");
+  const r = fromEl instanceof Element ? fromEl.getBoundingClientRect() : fromEl;
+  const prev = focus.kind;
+  if (prev === kind) {  // 같은 종류(다른 위기 선택): 다시 만들지 않고 값만. 아직 열리는 중이면 done 이 그린다
+    renderFocusHead();
+    if (f.classList.contains("ready")) FOCUS[kind](body, state, false);
+    return;
+  }
+  clearTimeout(focus.tOpen); clearTimeout(focus.tClose);
+  const gen = ++focus.gen;
+  focus.kind = kind; focus.from = r;
+  renderFocusHead();
+  if (prev) {
+    if (FOCUS_CLOSE[prev]) FOCUS_CLOSE[prev]();
+    body.innerHTML = ""; f.classList.remove("ready"); void f.offsetWidth; f.classList.add("ready");
+    FOCUS[kind](body, state, true);
+    return;
+  }
+  const to = focusRect();
+  placeFocus(to);
+  f.classList.add("open"); f.classList.remove("ready", "anim");
+  f.style.transform = flipFrom(r, to);
+  // 위기 목록은 위기 확대 화면일 때만 밝게 (위기를 바꿔 볼 필요가 있는 건 그 화면뿐)
+  $("dim").classList.add("on");
+  f.appendChild($("controls"));  // 시간 조작은 확대 중에도 패널 아래에서 쓴다
+  body.innerHTML = "";
+  void f.offsetWidth;
+  f.classList.add("anim"); f.style.transform = "none";
+  const done = () => {
+    if (gen !== focus.gen) return;  // 그사이 닫혔거나 다른 카드로 바뀌었다
+    f.classList.add("ready"); FOCUS[kind](body, state, true);
+  };
+  if (REDUCED) done(); else focus.tOpen = setTimeout(done, 430);
+}
+function closeFocus() {
+  if (!focus.kind) return;
+  const f = $("focus"), kind = focus.kind;
+  clearTimeout(focus.tOpen); clearTimeout(focus.tClose);
+  const gen = ++focus.gen;
+  focus.kind = null;
+  f.classList.remove("ready");
+  $("dim").classList.remove("on");
+  $("stage").appendChild($("controls"));
+  if (FOCUS_CLOSE[kind]) FOCUS_CLOSE[kind]();
+  const finish = () => {
+    if (gen !== focus.gen) return;  // 줄어드는 사이 다른 카드가 열렸다
+    f.classList.remove("open", "anim"); f.style.transform = ""; $("focusBody").innerHTML = "";
+  };
+  if (REDUCED || !focus.from) { finish(); return; }
+  f.style.transform = flipFrom(focus.from, focusRect());
+  focus.tClose = setTimeout(finish, 450);
+}
+// 닫을 때 원래대로 돌려야 하는 것 (위기 화면의 3D 등)
+const FOCUS_CLOSE = {};
+document.querySelectorAll("#bottom .panel[data-focus], #mix[data-focus]").forEach(el =>
+  el.addEventListener("click", () => openFocus(el.dataset.focus, el)));
+$("dim").addEventListener("click", closeFocus);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeFocus(); });
+window.addEventListener("resize", () => { if (focus.kind) placeFocus(focusRect()); });
+
+
+// ── 확대 내용 ① 실시간 수급 · ESS · 최적화 ────────────────────────────────
+const rvi = (i) => `class="rv" style="--i:${i}"`;
+const pct1 = (v) => `${v.toFixed(1)}`;
+// 세로 배터리 (SVG): 바깥 = 용량, fill = 0~1 채움. marks = [[0~1 높이, 색, 글]]
+function batterySvg(id, color, marks = [], terminal = true) {
+  const m = marks.map(([f, c, txt, dy = 4]) => {  // dy = 글자 위치 (가까운 두 선의 글자가 겹치지 않게)
+    const y = 330 - 300 * f;
+    return `<line x1="20" y1="${y}" x2="176" y2="${y}" stroke="${c}" stroke-width="2" stroke-dasharray="6 4"/>` +
+      `<text x="182" y="${y + dy}" font-size="12" fill="${c}">${txt}</text>`;
+  }).join("");
+  return `<svg viewBox="0 0 250 350" id="${id}">
+    <defs><pattern id="${id}-st" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="3" height="8" fill="${color}" opacity=".35"/></pattern></defs>
+    ${terminal ? `<rect x="70" y="14" width="56" height="16" rx="4" fill="#3a3f46"/>` : ""}
+    <rect x="20" y="30" width="156" height="300" rx="14" fill="url(#${id}-st)" stroke="#8b9099" stroke-width="3"/>
+    <rect class="lvl" x="26" y="324" width="144" height="0" rx="10" fill="${color}" opacity=".9"/>
+    ${m}</svg>`;
+}
+// 배터리 수위를 지금 높이에서 목표 높이로 (SVG 속성을 직접 바꾼다 — CSS 로 y·height 를 옮기면 반영되지 않는 브라우저가 있다)
+// 실시간 수급용: 전력망 전체의 공급 능력 기둥 (ESS 배터리와 같은 틀이지만 단자가 없다)
+// 실시간 수급(전력망 전체)용 반원 계기판 — 배터리(ESS)와 모양이 겹치지 않게. 바늘 = 예비율 (0~60%)
+const GAUGE_MAX = 60;
+// 바늘 각도: 0% = 왼쪽(-90°), 60% = 오른쪽(+90°). 바늘 모양은 위를 향해 그려 둔다
+const gaugeDeg = (pct) => -90 + 180 * Math.max(0, Math.min(GAUGE_MAX, pct || 0)) / GAUGE_MAX;
+function gaugeSvg(id, pct, level, w = 200) {
+  const cx = 100, cy = 96, r = 78, MAX = GAUGE_MAX, ang = v => Math.PI * (1 - Math.max(0, Math.min(MAX, v)) / MAX);
+  const pt = (v, rr) => [cx + rr * Math.cos(ang(v)), cy - rr * Math.sin(ang(v))];
+  const arc = (a, b, col, op = 1) => { const [x1, y1] = pt(a, r), [x2, y2] = pt(b, r);
+    return `<path d="M${x1},${y1} A${r},${r} 0 0 1 ${x2},${y2}" fill="none" stroke="${col}" stroke-width="14" opacity="${op}"/>`; };
+  const ticks = [0, 5, 7, 10, 20, 30, 40, 50, 60].map(v => { const [x1, y1] = pt(v, r - 11), [x2, y2] = pt(v, r - 18), [tx, ty] = pt(v, r - 28);
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#8b9099" stroke-width="1.2"/>` +
+      (v % 20 === 0 || v === 7 ? `<text x="${tx}" y="${ty + 3}" font-size="8" fill="#8b9099" text-anchor="middle">${v}</text>` : ""); }).join("");
+  const c = LEVEL_COLOR[level || "none"], deg = gaugeDeg(pct);
+  return `<svg id="${id}" viewBox="0 0 200 122" width="${w}" style="display:block;max-width:100%">
+    ${arc(0, 5, "#ff5d5d", .85)}${arc(5, 7, "#f5b942", .85)}${arc(7, MAX, "#19e6c1", .35)}${ticks}
+    <g class="needle" style="transform-origin:${cx}px ${cy}px;transform:rotate(${deg}deg);transition:transform .9s cubic-bezier(.2,.8,.2,1)">
+      <polygon points="${cx - 3},${cy} ${cx + 3},${cy} ${cx},${cy - r + 6}" fill="#e8eaed"/></g>
+    <circle cx="${cx}" cy="${cy}" r="7" fill="#e8eaed"/><circle cx="${cx}" cy="${cy}" r="3" fill="#15171a"/>
+    <text x="${cx}" y="${cy + 22}" text-anchor="middle" font-size="18" font-weight="800" fill="${c}">${pct == null ? "-" : fmt(pct) + "%"}</text>
+    <text x="${cx}" y="${cy - 26}" text-anchor="middle" font-size="9" fill="${c}">${LEVEL_TEXT[level || "none"]}</text></svg>`;
+}
+function setBattery(svg, frac) {
+  const r = svg && svg.querySelector(".lvl");
+  if (!r) return;
+  const to = Math.max(0, Math.min(1, frac || 0)) * 294, from = +(r.dataset.h || 0);
+  r.dataset.h = to;
+  const put = (h) => { r.setAttribute("y", 324 - h); r.setAttribute("height", h); };
+  if (REDUCED) { put(to); return; }
+  const t0 = performance.now();
+  const step = () => {
+    const k = Math.max(0, Math.min(1, (performance.now() - t0) / 700)), e = 1 - Math.pow(1 - k, 3);
+    put(from + (to - from) * e);
+    if (k < 1 && +r.dataset.h === to) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+FOCUS.realtime = (b, st, first) => {
+  const rt = VIEW.realtime;
+  if (!rt) { if (first) b.innerHTML = `<div class="none" style="height:100%">collector 응답 없음</div>`; return; }
+  if (!first) return;  // 실측은 시간 슬라이더와 무관하다
+  const c = LEVEL_COLOR[rt.level], pct = rt.demand_mw / rt.supply_mw * 100;
+  b.innerHTML = `<div class="fx fx-2" style="grid-template-columns:320px 1fr">
+    <div class="fx-card rv" style="--i:0;display:flex;flex-direction:column;justify-content:space-evenly">
+      <div class="fx-k">전력망 전체 예비율 계기판 · 빨강 5% 미만 · 노랑 7% 미만</div>
+      ${gaugeSvg("rtGauge", 0, rt.level, 290)}
+      <div><div class="fx-k" style="margin-bottom:6px">공급 능력 막대 안에 수요가 찬 만큼 · 빗금 = 예비력</div>
+        <div style="position:relative;height:22px;border-radius:4px;overflow:hidden;background:repeating-linear-gradient(135deg,#19e6c1 0 3px,transparent 3px 7px);opacity:.95">
+          <div id="rtFill" style="height:100%;width:0;background:#19e6c1;transition:width .9s cubic-bezier(.2,.8,.2,1)"></div></div>
+        <div class="fx-row" style="border:0"><span>수요 ${gw(rt.demand_mw)}</span><b>공급 능력 ${gw(rt.supply_mw)}</b></div></div></div>
+    <div style="display:grid;gap:14px;grid-template-rows:auto 1fr;min-width:0">
+      <div class="fx-card rv" style="--i:1"><div class="fx-k">예비율 = (공급 능력 − 수요) ÷ 수요</div>
+        <div class="fx-big" style="color:${c}"><span id="rtPct">0</span><small>% ${LEVEL_TEXT[rt.level]}</small></div>
+        <div class="fx-row"><span>공급 능력</span><b>${gw(rt.supply_mw)}</b></div>
+        <div class="fx-row"><span>전력 수요</span><b>${gw(rt.demand_mw)}</b></div>
+        <div class="fx-row"><span>예비력</span><b>${gw(rt.supply_mw - rt.demand_mw)}</b></div></div>
+      <div class="fx-card rv" style="--i:2"><div class="fx-k">최근 실측 예비율 추이 (10분 간격)</div><div id="rtTrend"></div></div>
+    </div></div>`;
+  // 바늘과 막대는 0 에서 출발해 제 값으로 움직인다
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const g = $("rtGauge");
+    if (g) { g.querySelector(".needle").style.transform = `rotate(${gaugeDeg(rt.reserve_pct)}deg)`;
+             const vt = g.querySelectorAll("text"); vt[vt.length - 2].textContent = `${fmt(rt.reserve_pct)}%`; }
+    if ($("rtFill")) $("rtFill").style.width = `${Math.min(100, pct)}%`;
+  }));
+  tween($("rtPct"), rt.reserve_pct, pct1);
+  const tr = rt.trend || [];
+  if (tr.length < 2) { $("rtTrend").innerHTML = none("추이 데이터 없음"); return; }
+  const vals = tr.map(p => p.reserve_pct), lo = Math.min(0, ...vals), hi = Math.max(10, ...vals) * 1.1;
+  const X = i => 40 + 620 * i / (tr.length - 1), Y = v => 190 - 170 * (v - lo) / (hi - lo);
+  const line = (v, col, txt, dy) => `<line x1="40" y1="${Y(v)}" x2="660" y2="${Y(v)}" stroke="${col}" stroke-dasharray="5 4"/>` +
+    `<text x="36" y="${Y(v) + dy}" font-size="11" fill="${col}" text-anchor="end">${txt}</text>`;
+  $("rtTrend").innerHTML = `<svg viewBox="0 0 680 215">${line(7, "#f5b942", "7%", -3)}${line(5, "#ff5d5d", "5%", 11)}
+    <polyline class="draw" points="${vals.map((v, i) => `${X(i)},${Y(v)}`).join(" ")}" fill="none" stroke="#19e6c1" stroke-width="2.5"/>
+    <circle cx="${X(tr.length - 1)}" cy="${Y(vals[vals.length - 1])}" r="5" fill="#19e6c1"/>
+    <text x="40" y="210" font-size="11" fill="#8b9099">${tr[0].time}</text>
+    <text x="660" y="210" font-size="11" fill="#8b9099" text-anchor="end">${tr[tr.length - 1].time}</text></svg>`;
+};
+
+FOCUS.ess = (b, st, first) => {
+  const ep = VIEW.ess_plan, h = st.h;
+  if (!ep) { if (first) b.innerHTML = `<div class="none" style="height:100%">ESS 계획 없음</div>`; return; }
+  const soc = ep.soc_pct[h], mw = ep.ess_mw[h] || 0;
+  const mode = mw > 1 ? "방전" : mw < -1 ? "충전" : "대기";
+  if (first) {
+    const m = ep.ess_mw.length, mx = Math.max(1, ...ep.ess_mw.map(v => Math.abs(v || 0)));
+    const X = i => 30 + 640 * (i + .5) / m, bw = 640 / m * .66;
+    const bars = ep.ess_mw.map((v, i) => {
+      const hh = Math.abs(v || 0) / mx * 120;
+      return `<rect class="bar${v < 0 ? " neg" : ""}" style="animation-delay:${300 + i * 30}ms" x="${X(i) - bw / 2}" y="${v > 0 ? 140 - hh : 140}"
+        width="${bw}" height="${hh}" fill="${v > 0 ? "#19e6c1" : "#f472b6"}" opacity=".9"/>`;
+    }).join("");
+    b.innerHTML = `<div class="fx fx-2">
+      <div class="fx-card rv" style="--i:0"><div class="fx-k">충전량 (SoC)</div>${batterySvg("essBat", "#19e6c1")}
+        <div class="fx-big" style="text-align:center"><span id="essSoc">0</span><small>%</small></div>
+        <div class="fx-note" style="text-align:center" id="essMode"></div></div>
+      <div style="display:grid;gap:14px;grid-template-rows:auto 1fr;min-width:0">
+        <div class="fx-card rv" style="--i:1"><div class="fx-k">피크 감소 (기준 ${VIEW.targets.ess_peak_cut_pct}% 이상)</div>
+          <div class="fx-big" style="color:${ep.ok ? "#19e6c1" : "#f5b942"}"><span id="essCut">0</span><small>% ${mark(ep.ok)}</small></div>
+          <div class="fx-row"><span>최대 부하 (ESS 없이)</span><b>${gw(ep.before_mw)}</b></div>
+          <div class="fx-row"><span>최대 부하 (ESS 운전)</span><b>${gw(ep.after_mw)}</b></div>
+          <div class="fx-note">피크 감소 운전 계획 기준 · 3D 의 ESS 는 비용 최소 계획이라 값이 다를 수 있습니다</div></div>
+        <div class="fx-card rv" style="--i:2"><div class="fx-k">24시간 충·방전 (위 = 방전 · 아래 = 충전)</div>
+          <svg viewBox="0 0 680 280" id="essBars"><line x1="30" y1="140" x2="670" y2="140" stroke="#3a3f46"/>${bars}
+            <line id="essNow" x1="0" y1="10" x2="0" y2="270" stroke="#f5b942" stroke-width="2" style="transition:transform .4s"/>
+            <text x="${X(0)}" y="278" font-size="11" fill="#8b9099" text-anchor="middle">0시</text>
+            <text x="${X(m - 1)}" y="278" font-size="11" fill="#8b9099" text-anchor="middle">${m - 1}시</text></svg></div>
+      </div></div>`;
+    tween($("essCut"), ep.cut_pct, pct1);
+  }
+  const X = i => 30 + 640 * (i + .5) / ep.ess_mw.length;
+  const now = $("essNow");
+  if (now) now.style.transform = `translateX(${X(h)}px)`;
+  setBattery($("essBat"), (soc || 0) / 100);
+  tween($("essSoc"), soc, v => Math.round(v));
+  if ($("essMode")) $("essMode").textContent = `${h}시 · ${mode}${Math.abs(mw) > 1 ? " " + gw(Math.abs(mw)) : ""}`;
+};
+
+
+// ── 공급 구성 확대: 발전원별 연료비·출력·설비·이용률·가동·상태 + 공급 비중 ──
+const MIX_FUELS = { 원자력: ["nuclear"], 석탄: ["bituminous_coal", "anthracite"], LNG: ["lng"], 수력: ["hydro"] };
+FOCUS.mix = (b, st, first) => {
+  const h = st.h, cur = current(h), names = order();
+  const cost = (n) => {  // 원/MWh. 석탄은 유연탄·무연탄 두 값
+    if (RENEW[n]) return "0";
+    if (n === "ESS") return "-";
+    const vs = MIX_FUELS[n].map(f => (VIEW.merit.find(m => m.fuel === f) || {}).cost_krw_per_mwh).filter(v => v != null);
+    return vs.length ? vs.map(v => Math.round(v).toLocaleString("ko-KR")).join(" / ") : "-";
+  };
+  const rows = names.map((n, i) => {
+    const s = supply(n, h), mw = s.ess ? Math.max(0, s.mw || 0) : s.mw, ratio = s.cap && mw != null ? mw / s.cap : 0;
+    const state = s.tripped ? `<span class="chip" style="--c:#ff5d5d;margin:0">${s.tripped.toLocaleString("ko-KR")}MW 탈락</span>`
+      : s.cut && mw != null ? `<span class="chip" style="--c:#ff5d5d;margin:0">구름 −${Math.round((1 - effect().solar_mult) * 100)}%</span>`
+      : s.ess ? (s.mw > 1 ? "방전" : s.mw < -1 ? `충전 ${gw(-s.mw)}` : "대기")
+      : mw == null ? "예측 없음" : (mw || 0) < 1 ? (RENEW[n] ? (n === "태양광" ? "해 없음" : "바람 없음") : "정지") : "가동";
+    return { n, i, s, mw, ratio, state };
+  });
+  const total = rows.reduce((a, r) => a + Math.max(0, r.mw || 0), 0);
+  const share = rows.filter(r => (r.mw || 0) > 0).map(r => `<div title="${r.n} ${gw(r.mw)}" style="flex:${r.mw};background:${COLOR[r.n]};
+      display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#15171a;min-width:0;overflow:hidden;white-space:nowrap">
+      ${r.mw / total > .07 ? `${r.n} ${Math.round(r.mw / total * 100)}%` : ""}</div>`).join("");
+  b.innerHTML = `<div class="fx" style="grid-template-rows:auto 1fr">
+    <div class="fx-card ${first ? "rv" : ""}" style="--i:0">
+      <div style="display:flex;justify-content:space-between;align-items:baseline">
+        <div class="fx-k">${h}시 공급 비중 (총 공급 = 발전원 출력 + ESS 방전)</div>
+        <div><span class="fx-k">총 공급 </span><b style="font-size:22px">${gw(total)}</b>
+          <span class="fx-k"> · 수요 ${gw(cur.demand + renewMw(HRS[h]))}</span></div></div>
+      <div style="display:flex;height:30px;border-radius:6px;overflow:hidden;margin-top:8px;gap:2px">${share}</div></div>
+    <div class="fx-card ${first ? "rv" : ""}" style="--i:1;overflow:auto">
+      <table><tr><th>순서</th><th>발전원</th><th>연료비 (원/MWh)</th><th>${h}시 출력</th><th>설비</th><th style="width:26%">이용률 (출력 ÷ 설비)</th><th>가동</th><th>상태</th></tr>
+      ${rows.map(r => `<tr><td>${r.i + 1}</td><td><span style="color:${COLOR[r.n]}">■</span> ${r.n}</td><td>${cost(r.n)}</td>
+        <td>${r.mw == null ? "-" : gw(r.mw)}</td><td>${r.s.cap ? gw(r.s.cap) : "-"}</td>
+        <td><div style="display:flex;align-items:center;gap:8px"><div style="flex:1;height:10px;border-radius:5px;background:var(--panel)">
+          <div style="height:100%;border-radius:5px;background:${COLOR[r.n]};width:${Math.min(100, r.ratio * 100)}%;transition:width .5s"></div></div>
+          <span style="min-width:36px;text-align:right">${Math.round(r.ratio * 100)}%</span></div></td>
+        <td>${GROUP[r.n] ? `${r.s.on}/${r.s.units}기` : "-"}</td><td>${r.state}</td></tr>`).join("")}
+      </table>
+      <div class="fx-note">순서 = 연료비가 싼 순서 = 켜는 순서 (재생은 연료비 0) · 위기를 고르면 탈락·구름이 반영됩니다</div></div></div>`;
+};
+
+FOCUS.opt = (b, st, first) => {
+  if (!first) return;  // 하루 계획 전체의 결과라 시간과 무관하다
+  const o = VIEW.optimization, T = VIEW.targets;
+  const vss = o.vss_pct == null ? `<div class="fx-note" style="text-align:center">계산 결과 없음</div>`
+    : o.eev_won == null || o.rp_won == null  // 결과는 있는데 EEV·RP 값이 없으면 식 없이 값만
+    ? `<div class="fx-big">${fmt(o.vss_pct)}<small>% ${mark(o.vss_ok)}</small></div>`
+    : `<div class="fx-eq" style="font-size:24px">VSS = (EEV − RP) ÷ EEV</div>
+       <div class="fx-eq" style="font-size:19px"><span class="op">= (${eok2(o.eev_won)} − ${eok2(o.rp_won)}) ÷ ${eok2(o.eev_won)}</span></div>
+       <div class="fx-eq">= <span class="res" style="color:${o.vss_ok ? "#19e6c1" : "#f5b942"}">${fmt(o.vss_pct)}%</span>
+         ${mark(o.vss_ok)} <span class="op" style="font-size:14px">기준 ${T.vss_pct}% 이상</span></div>`;
+  b.innerHTML = `<div class="fx" style="grid-template-columns:1fr 1fr">
+    <div class="fx-card rv" style="--i:0;padding:22px 18px;display:flex;flex-direction:column;justify-content:center;gap:6px">
+      <div class="fx-k">MILP · 결정론적 최적화 (예측 한 개로 비용 최소)</div>
+      <div class="fx-eq" style="font-size:24px">절감률 = (규칙 − MILP) ÷ 규칙</div>
+      <div class="fx-eq" style="font-size:19px"><span class="op">= (${eok2(o.rule_cost_won)} − ${eok2(o.milp_cost_won)}) ÷ ${eok2(o.rule_cost_won)}</span></div>
+      <div class="fx-eq">= <span class="res" style="color:${o.saving_ok ? "#19e6c1" : "#f5b942"}"><span id="optPct">0</span>%</span>
+        ${mark(o.saving_ok)} <span class="op" style="font-size:14px">기준 ${T.milp_saving_pct}% 이상</span></div>
+      <div class="fx-note" style="text-align:center">규칙 = 정해진 순서로 켜는 방식 · MILP = 비용이 가장 적은 조합을 계산</div>
+    </div>
+    <div class="fx-card rv" style="--i:1;padding:22px 18px;display:flex;flex-direction:column;justify-content:center;gap:6px">
+      <div class="fx-k">Two-Stage · 확률적 최적화 (수요 시나리오 ${o.n_scenarios ?? "-"}개를 함께 고려)</div>
+      ${vss}
+      <div class="fx-note" style="text-align:center">EEV = 평균 예측으로 짠 계획의 기대 비용 · RP = 시나리오를 고려한 계획의 기대 비용</div>
+    </div></div>`;
+  tween($("optPct"), o.saving_pct, pct1);
+};
+
+// ── 확대 내용 ② Merit Order · 탄소 · 위기 ────────────────────────────────
+const FUEL_KO = { renew: "재생(태양광·풍력)", nuclear: "원자력", bituminous_coal: "유연탄", anthracite: "무연탄", lng: "LNG", hydro: "수력" };
+// 석탄은 3D 색(#64748b)이 어두운 바탕 글씨로 안 보여 확대 화면에서만 밝게
+const FUEL_COLOR = { renew: "#facc15", nuclear: COLOR.원자력, bituminous_coal: "#94a3b8", anthracite: "#cbd5e1", lng: COLOR.LNG, hydro: COLOR.수력 };
+const won0 = (v) => v == null ? "-" : Math.round(v).toLocaleString("ko-KR");
+// 식에 넣는 숫자: 차이가 작아 GW(0.1)·억원(1) 반올림이면 보이는 숫자로 다시 계산한 % 가 달라진다
+const mw0 = (v) => v == null ? "-" : `${Math.round(v).toLocaleString("ko-KR")} MW`;
+const renewMw = (hour) => (hour.solar_mw || 0) + (hour.wind_mw || 0);  // 그 시각 태양광 + 풍력 예측 출력
+
+FOCUS.merit = (b, st, first) => {
+  const h = st.h, hour = HRS[h], renew = renewMw(hour);
+  // 막대: 연료비 순. 폭 = 설비용량(재생은 그 시각 예측 출력), 안쪽 채움 = 그 시각 실제 출력, 높이 = 연료비
+  const steps = VIEW.merit.map(m => {
+    const out = m.fuel === "renew" ? renew : ((VIEW.fuel_mw || {})[m.fuel] || [])[h] || 0;
+    return { ...m, out, w: m.fuel === "renew" ? renew : (m.capacity_mw || 0) };
+  });
+  const total = steps.reduce((a, s) => a + s.w, 0) || 1, maxCost = Math.max(1, ...steps.map(s => s.cost_krw_per_mwh || 0));
+  const x0 = 70, x1 = 880, y0 = 280, y1 = 30, X = mw => x0 + (x1 - x0) * mw / total;
+  const Hc = c => Math.max(6, (y0 - y1) * (c || 0) / maxCost);
+  const need = hour.demand_mw + renew, marg = hour.marginal;
+  if (first) {
+    let acc = 0;
+    const bars = steps.map((s, i) => {
+      const x = X(acc), w = Math.max(0, X(acc + s.w) - x), hh = Hc(s.cost_krw_per_mwh), c = FUEL_COLOR[s.fuel] || "#8b9099";
+      acc += s.w;
+      return `<g class="bar" style="animation-delay:${200 + i * 110}ms" data-f="${s.fuel}">  <!-- 전체 1초 안 -->
+        <rect x="${x}" y="${y0 - hh}" width="${Math.max(0, w - 2)}" height="${hh}" fill="${c}" opacity=".18" stroke="${c}" stroke-opacity=".5"/>
+        <rect class="fill" x="${x}" y="${y0 - hh}" width="0" height="${hh}" fill="${c}" opacity=".85"/>
+        <text x="${x + w / 2}" y="${y0 + 16}" font-size="12" fill="#8b9099" text-anchor="middle">${w > 50 ? FUEL_KO[s.fuel] || s.name : ""}</text></g>`;
+    }).join("");
+    const ticks = [0, maxCost / 2, maxCost].map(c => `<text x="${x0 - 8}" y="${y0 - (y0 - y1) * c / maxCost + 4}" font-size="11" fill="#8b9099" text-anchor="end">${won0(c / 1000)}천</text>`).join("");
+    b.innerHTML = `<div class="fx" style="grid-template-rows:auto 1fr">
+      <div class="fx-card rv" style="--i:0;display:flex;gap:24px;align-items:baseline">
+        <div><div class="fx-k">지금 가격을 정하는 발전원</div><div class="fx-big" id="mMarg" style="font-size:36px"></div></div>
+        <div><div class="fx-k">그 발전원 연료비</div><div class="fx-big" style="font-size:36px"><span id="mCost">0</span><small>원/MWh</small></div></div>
+        <div class="fx-note" style="margin-left:auto;max-width:330px">싼 발전원부터 켜고, 수요를 채우는 마지막(가장 비싼) 발전원이 이 시각의 가격을 정합니다</div></div>
+      <div class="fx-card rv" style="--i:1;display:grid;grid-template-rows:1fr auto;gap:8px;min-height:0">
+        <svg viewBox="0 0 900 300" id="mSvg" style="max-height:330px">
+          <text x="${x0 - 8}" y="${y1 - 10}" font-size="11" fill="#8b9099" text-anchor="end">원/MWh</text>${ticks}
+          <line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y0}" stroke="#3a3f46"/>${bars}
+          <g id="mNeed" class="slide" style="transform:translateX(${x1}px)">
+            <line x1="0" y1="${y1 - 6}" x2="0" y2="${y0}" stroke="#e8eaed" stroke-width="2" stroke-dasharray="6 4"/>
+            <text id="mNeedT" x="6" y="${y1 + 6}" font-size="12" fill="#e8eaed"></text></g>
+          <text x="${x1}" y="${y1 - 10}" font-size="11" fill="#8b9099" text-anchor="end">싼 순서 → · 폭 = 설비용량(재생은 예측 출력) · 채움 = 이 시각 출력</text>
+        </svg>
+        <table id="mTab"></table></div></div>`;
+  }
+  // 값 이동: 채움 폭, 수요선, 한계 발전원 강조, 표
+  let acc = 0;
+  steps.forEach(s => {
+    const g = b.querySelector(`g[data-f="${s.fuel}"]`);
+    const x = X(acc); acc += s.w;
+    if (!g) return;
+    const fill = g.querySelector(".fill"), w = Math.max(0, X(acc) - x - 2) * Math.min(1, s.w ? s.out / s.w : 0);
+    fill.setAttribute("width", w);
+    g.classList.toggle("pulse", s.fuel === marg);
+    g.querySelector("rect").setAttribute("stroke-width", s.fuel === marg ? 3 : 1);
+  });
+  const nd = $("mNeed");
+  if (nd) requestAnimationFrame(() => { nd.style.transform = `translateX(${X(Math.min(need, total))}px)`; });
+  if ($("mNeedT")) $("mNeedT").textContent = `수요 ${gw(need)}`;
+  const m = steps.find(s => s.fuel === marg);
+  if ($("mMarg")) { $("mMarg").textContent = m ? FUEL_KO[m.fuel] || m.name : "-"; $("mMarg").style.color = m ? FUEL_COLOR[m.fuel] : ""; }
+  tween($("mCost"), m ? m.cost_krw_per_mwh : null, won0);
+  if ($("mTab")) $("mTab").innerHTML = `<tr><th>발전원</th><th>연료비 (원/MWh)</th><th>${h}시 출력</th><th>연료비 / 시간 = 출력 × 단가</th></tr>` +
+    steps.map(s => `<tr class="${s.fuel === marg ? "hl" : ""}"><td><span style="color:${FUEL_COLOR[s.fuel]}">■</span> ${FUEL_KO[s.fuel] || s.name}</td>
+      <td>${won0(s.cost_krw_per_mwh)}</td><td>${gw(s.out)}</td><td>${(s.out * (s.cost_krw_per_mwh || 0) / 1e8).toFixed(1)}억원</td></tr>`).join("");
+};
+
+FOCUS.carbon = (b, st, first) => {
+  const h = st.h, hour = HRS[h], fac = VIEW.co2_factor || {};
+  const fuels = Object.keys(VIEW.fuel_mw || {});
+  const rows = fuels.map(f => ({ f, mw: VIEW.fuel_mw[f][h] || 0, k: fac[f] })).map(r => ({ ...r, t: r.k == null ? null : r.mw * r.k }));
+  const maxT = Math.max(1, ...HRS.map((_, i) => fuels.reduce((a, f) => a + (VIEW.fuel_mw[f][i] || 0) * (fac[f] || 0), 0)));
+  if (first) {
+    const vals = HRS.map(x => x.co2_t), good = vals.filter(v => v != null);
+    const lo = Math.min(...good), hi = Math.max(...good);
+    const X = i => 40 + 600 * i / Math.max(1, vals.length - 1), Y = v => 170 - 140 * (v - lo) / ((hi - lo) || 1);
+    b.innerHTML = `<div class="fx" style="grid-template-columns:230px 1fr;grid-template-rows:auto 1fr">
+      <div class="fx-card rv" style="--i:0;grid-row:1 / 3;display:flex;flex-direction:column;align-items:center">
+        <div class="fx-k" style="align-self:flex-start">${h === undefined ? "" : "이 시각 배출량"}</div>
+        <svg viewBox="0 0 200 230" style="max-width:200px">
+          ${[0, 1, 2, 3, 4].map(i => `<circle class="puff" style="animation-delay:${i * .48}s;transform-box:fill-box;transform-origin:center" cx="118" cy="70" r="14" fill="#9aa4b2" opacity=".7"/>`).join("")}
+          <rect x="100" y="70" width="36" height="120" fill="#c9d2de"/><rect x="100" y="98" width="36" height="10" fill="#d4473f"/>
+          <rect x="40" y="150" width="130" height="50" rx="4" fill="#b8c3d1"/><rect x="20" y="200" width="170" height="8" fill="#3a3f46"/></svg>
+        <div class="fx-big"><span id="cTot">0</span><small>tCO₂</small></div>
+        <div class="fx-note" id="cInt"></div></div>
+      <div class="fx-card rv" style="--i:1"><div class="fx-k">발전원별 배출량 = 출력 × 배출계수</div><table id="cTab"></table></div>
+      <div class="fx-card rv" style="--i:2"><div class="fx-k">하루 배출 추이 (계획)</div>
+        <svg viewBox="0 0 660 190"><polyline class="draw" points="${vals.map((v, i) => v == null ? "" : `${X(i)},${Y(v)}`).join(" ")}" fill="none" stroke="#19e6c1" stroke-width="2.5"/>
+          <circle id="cNow" class="slide" r="6" fill="#e8eaed" stroke="#19e6c1" stroke-width="2" cx="0" cy="0"/>
+          <text x="40" y="188" font-size="11" fill="#8b9099">0시</text><text x="640" y="188" font-size="11" fill="#8b9099" text-anchor="end">${vals.length - 1}시</text></svg></div></div>`;
+    b.dataset.cx = JSON.stringify(vals.map((v, i) => v == null ? null : [X(i), Y(v)]));
+  }
+  const pts = JSON.parse(b.dataset.cx || "[]"), p = pts[h];
+  if (p && $("cNow")) $("cNow").style.transform = `translate(${p[0]}px, ${p[1]}px)`;
+  tween($("cTot"), hour.co2_t, v => Math.round(v).toLocaleString("ko-KR"));
+  if ($("cInt")) $("cInt").textContent = hour.co2_t == null || !hour.demand_mw ? "" :
+    `탄소 집약도 ${(hour.co2_t / hour.demand_mw).toFixed(3)} tCO₂/MWh (배출량 ÷ 순수요)`;
+  if ($("cTab")) $("cTab").innerHTML = `<tr><th>발전원</th><th>${h}시 출력</th><th>배출계수 (t/MWh)</th><th>배출량 (t)</th><th style="width:34%"></th></tr>` +
+    rows.map(r => `<tr><td><span style="color:${FUEL_COLOR[r.f] || "#8b9099"}">■</span> ${FUEL_KO[r.f] || r.f}</td><td>${gw(r.mw)}</td>
+      <td>${r.k == null ? "-" : r.k.toFixed(3)}</td><td>${r.t == null ? "-" : Math.round(r.t).toLocaleString("ko-KR")}</td>
+      <td><div class="track" style="height:8px;background:var(--panel)"><div style="height:100%;width:${(r.t || 0) / maxT * 100}%;background:${FUEL_COLOR[r.f] || "#8b9099"};transition:width .6s"></div></div></td></tr>`).join("");
+};
+
+
+function update() {
+  renderTimeline();
+  renderSummary();
+  renderList();
+  renderPanels();
+  window.vppHooks.forEach(f => f(state));
+  if (focus.kind && $("focus").classList.contains("ready")) {
+    renderFocusHead();
+    FOCUS[focus.kind]($("focusBody"), state, false);
+  }
+  animateNums(document);
+  slideMarks(document);
+}
+
+const slider = $("hour");
+if (ok) { slider.max = HRS.length - 1; }
+else { slider.disabled = true; $("play").disabled = true;
+       $("err").textContent = "급전 계획을 불러오지 못했습니다"; $("err").style.display = "flex"; }
+slider.value = state.h;
+// 손으로 끌면 가장 가까운 시각으로 (계획은 1시간 단위), 놓으면 손잡이도 그 자리에 맞춘다
+slider.addEventListener("input", () => {
+  const h = Math.round(+slider.value);
+  if (h !== state.h) { state.h = h; update(); }
+});
+slider.addEventListener("change", () => { slider.value = state.h; });
+let playing = false, playRaf = 0;
+const STEP_MS = 1200;  // 재생 때 한 시간이 흐르는 시간
+// 재생: 손잡이가 지금 시각에서 다음 시각까지 연속으로 흐르고, 도착하면 그 시각 값으로 넘어간다
+function playStep() {
+  const from = state.h, to = (from + 1) % HRS.length, t0 = performance.now();
+  const tick = () => {
+    if (!playing) return;
+    // rAF 가 넘겨 주는 시각은 환경에 따라 기준이 달라 t0 와 같은 시계(performance.now)로 잰다
+    const k = Math.max(0, Math.min(1, (performance.now() - t0) / STEP_MS));
+    slider.value = from + k;  // 23 → 0 으로 넘어갈 때는 끝까지 간 뒤 처음으로
+    if (k < 1) { playRaf = requestAnimationFrame(tick); return; }
+    state.h = to; slider.value = to; update();
+    playStep();
+  };
+  playRaf = requestAnimationFrame(tick);
+}
+$("play").addEventListener("click", () => {
+  playing = !playing;
+  if (playing) playStep(); else { cancelAnimationFrame(playRaf); slider.value = state.h; }
+  $("play").classList.toggle("on", playing);
+  $("play").textContent = playing ? "❚❚" : "▶";
+});
+</script>
+<script>
+// ── 3D 발전 단지 (Two-Stage 탭 scene3d.html 과 같은 모형·조명·카메라) ─────────────────────
+// 맨 뒤 가운데 = VPP 관제센터, 그 양옆 = 도시(수요)와 ESS, 앞 두 줄 = 발전소 6곳.
+// 켜져 있으면 창문·포인트 색에 불이 들어오고 연기·물줄기·터빈이 움직이며 관제센터로 전력이 흐른다.
+// 타일 앞 가장자리의 누운 배터리 = 출력 / 설비용량. 관제센터·도시 빛 = 예비율 알람 색.
+(function build() {
+  if (typeof THREE === "undefined" || !THREE.OrbitControls) return;
+  const host = $("stage"), canvas = $("c");
+  const W = () => host.clientWidth, H = () => host.clientHeight;
+  let renderer;
+  try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); }
+  catch (e) { $("err").textContent = "3D 장면을 불러오지 못했습니다 (WebGL 미지원)"; $("err").style.display = "flex"; return; }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); renderer.setSize(W(), H(), false);
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  const scene = new THREE.Scene();
+  const bgDay = new THREE.Color(0x2a2d32), bgNight = new THREE.Color(0x1a1c1f);
+  const TEAL = new THREE.Color(0x19e6c1), OFF = new THREE.Color(0x3a3f46);
+  scene.background = bgDay.clone();
+  scene.fog = new THREE.Fog(scene.background, 650, 1200);  // 장면(카메라에서 ~340)엔 안개가 끼지 않게
+
+  const camera = new THREE.PerspectiveCamera(26, W() / H(), 1, 1200);
+  camera.position.set(-173, 250, 285);
+  const controls = new THREE.OrbitControls(camera, canvas);
+  controls.target.set(2, 0, -16); controls.enableDamping = true; controls.enablePan = false;
+  controls.minPolarAngle = .5; controls.maxPolarAngle = 1.0;
+  controls.minAzimuthAngle = -.95; controls.maxAzimuthAngle = .35;
+  controls.minDistance = 210; controls.maxDistance = 520;
+
+  const hemi = new THREE.HemisphereLight(0xf2f4f7, 0x1a1c1f, .7); scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xffffff, .75);
+  sun.position.set(-60, 110, 80); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -150, right: 150, top: 150, bottom: -150, near: 1, far: 380 });
+  sun.shadow.bias = -.0005; scene.add(sun);
+  const rim = new THREE.DirectionalLight(0x9ff5e4, .2); rim.position.set(80, 40, -90); scene.add(rim);
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), new THREE.MeshStandardMaterial({ color: 0x25282c, roughness: 1 }));
+  ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+  const grid = new THREE.GridHelper(600, 100, 0x33373d, 0x2c2f34); grid.position.y = .02; scene.add(grid);
+
+  // ── 도우미 ──
+  let seed = 7;
+  const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+  function rbox(w, h, d, r = .5) {  // 모서리를 둥글린 상자, 밑면이 y = 0
+    const s = new THREE.Shape(), x = -w / 2 + r, z = -d / 2 + r, ww = w - 2 * r, dd = d - 2 * r;
+    s.moveTo(x, z); s.lineTo(x + ww, z); s.lineTo(x + ww, z + dd); s.lineTo(x, z + dd); s.lineTo(x, z);
+    const g = new THREE.ExtrudeGeometry(s, { depth: Math.max(.01, h - 2 * r), bevelEnabled: true, bevelThickness: r,
+      bevelSize: r, bevelSegments: 3, curveSegments: 4 });
+    g.rotateX(-Math.PI / 2); g.translate(0, r, 0); return g;
+  }
+  const std = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: .62, metalness: .08 }, o));
+  const CONCRETE = 0xd3d6db, STEEL = 0x9aa0a8;
+  const winTex = (() => {  // 창문 띠 (밝은 칸 = 불 켜진 창)
+    const c = document.createElement("canvas"); c.width = 128; c.height = 32; const x = c.getContext("2d");
+    x.fillStyle = "#000"; x.fillRect(0, 0, 128, 32);
+    for (let i = 0; i < 16; i++) { if (rnd() < .82) { x.fillStyle = `rgb(255,${220 + (rnd() * 30 | 0)},${150 + (rnd() * 50 | 0)})`; x.fillRect(i * 8 + 1.5, 6, 5, 20); } }
+    const t = new THREE.CanvasTexture(c); t.wrapS = THREE.RepeatWrapping; return t;
+  })();
+  const plants = {};
+  function part(p, geo, color, x, y, z, o = {}) {
+    const m = std(color, Object.assign({ transparent: true }, o));
+    const mesh = new THREE.Mesh(geo, m); mesh.position.set(x, y, z);
+    mesh.castShadow = true; mesh.receiveShadow = true; p.top.add(mesh); p.mats.push(m); return mesh;
+  }
+  function accent(p, geo, x, y, z) {  // 발전원 색 포인트 (가동 중이면 빛난다)
+    const m = std(p.color, { emissive: p.color, emissiveIntensity: 0, transparent: true });
+    const mesh = new THREE.Mesh(geo, m); mesh.position.set(x, y, z); mesh.castShadow = true; p.top.add(mesh);
+    p.mats.push(m); p.accents.push(m); return mesh;
+  }
+  function windows(p, w, h, x, y, z, ry = 0) {
+    const t = winTex.clone(); t.needsUpdate = true; t.repeat.set(Math.max(1, w / 6), 1);
+    const m = new THREE.MeshStandardMaterial({ color: 0x1b2333, emissive: 0xffd9a0, emissiveMap: t, emissiveIntensity: 0, transparent: true });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), m); mesh.position.set(x, y, z); mesh.rotation.y = ry;
+    p.top.add(mesh); p.mats.push(m); p.wins.push(m); return mesh;
+  }
+  function puffs(p, x, y, z, size, color = 0xe5ebf3) {
+    for (let i = 0; i < 7; i++) {
+      const s = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0, roughness: 1 }));
+      s.position.set(x, y, z); p.top.add(s); p.smoke.push({ s, b: new THREE.Vector3(x, y, z), t: i / 7, size });
+    }
+  }
+
+  // ── 배치: 맨 뒤 = 도시 · 관제센터 · ESS. 앞쪽은 성격이 다른 두 구역으로 나눈다 ──
+  //   왼쪽 = 급전 발전원 (원자력·석탄·LNG·수력): MILP 가 연료비 순으로 켜고 끈다
+  //   오른쪽 = 재생에너지 (태양광·풍력): 켜고 끄지 않고 날씨(예측)대로 들어온다
+  const HUB = new THREE.Vector3(0, 0, -78);
+  const ORDER = ["원자력", "석탄", "LNG", "수력", "태양광", "풍력", "ESS", "도시"];
+  const POS = { 원자력: [-50, -14], 석탄: [-12, -14], LNG: [-50, 32], 수력: [-12, 32], 태양광: [46, -14], 풍력: [46, 32],
+                ESS: [50, -68], 도시: [-52, -68] };
+  // 구역 바닥판 (색·테두리로만 구분): [중심 x, 중심 z, 폭, 깊이, 바닥색, 테두리 색]
+  const ZONES = [
+    [-31, 9, 77, 83, 0x2a2e37, 0x8fa3c7],  // 급전 발전원 (원자력·석탄·LNG·수력)
+    [46, 9, 39, 83, 0x27302b, 0x7fd6a4],   // 재생에너지 (태양광·풍력)
+  ];
+  ORDER.forEach(name => {
+    const [x, z] = POS[name];
+    const g = new THREE.Group(); g.position.set(x, 0, z); scene.add(g);
+    const color = new THREE.Color(COLOR[name] || "#c7d2fe");
+    const p = { name, g, color, mats: [], accents: [], wins: [], smoke: [], cur: 0, target: 0,
+                pos: new THREE.Vector3(x, 0, z), pt: new THREE.Vector3(x, 9, z) };  // pt = 지시선이 닿는 모형 위 점
+    const tile = new THREE.Mesh(rbox(27, 1.6, 25, .4), std(0x33373d, { roughness: .85, transparent: true }));
+    tile.receiveShadow = true; g.add(tile);
+    const trim = new THREE.Mesh(rbox(27.8, .6, 25.8, .2), std(OFF, { emissive: TEAL, emissiveIntensity: 0, transparent: true }));
+    trim.position.y = -.1; g.add(trim); p.trim = trim.material;
+    const top = new THREE.Group(); top.position.y = 1.6; g.add(top); p.top = top;
+    if (name !== "도시") {  // 누운 배터리 (출력 / 설비)
+      const BL = 19, BT = 2.2, BW = 3.4;
+      const batt = new THREE.Group(); batt.position.set(-1, 1.6 + BT / 2 + .2, 10.4); g.add(batt);
+      batt.add(new THREE.Mesh(rbox(BL, BT, BW, .5).translate(0, -BT / 2, 0),
+        new THREE.MeshStandardMaterial({ color: 0x15171a, transparent: true, opacity: .4, depthWrite: false })));
+      batt.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(BL, BT, BW)), new THREE.LineBasicMaterial({ color: 0x8b9099 })));
+      const nub = new THREE.Mesh(new THREE.BoxGeometry(1, BT * .55, BW * .5), std(0x8b9099)); nub.position.x = BL / 2 + .5; batt.add(nub);
+      const fluidM = std(0x19e6c1, { emissive: 0x0f9e85, emissiveIntensity: .8 });
+      const fluid = new THREE.Mesh(new THREE.BoxGeometry(1, BT - .5, BW - .5), fluidM); batt.add(fluid);
+      Object.assign(p, { fluid, fluidM, battL: BL - .5, fill: 0, tfill: 0 });
+    }
+    plants[name] = p;
+  });
+
+  // 구역 바닥판
+  ZONES.forEach(([x, z, w, d, floor, edge]) => {
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(w, .3, d), std(floor, { roughness: .95 }));
+    pad.position.set(x, .15, z); pad.receiveShadow = true; scene.add(pad);
+    pad.add(new THREE.LineSegments(new THREE.EdgesGeometry(pad.geometry), new THREE.LineBasicMaterial({ color: edge })));
+  });
+
+  // 원자력: 쌍곡선 냉각탑 + 격납 돔 + 터빈동
+  (function () {
+    const p = plants["원자력"];
+    const prof = []; for (let i = 0; i <= 30; i++) { const k = i / 30; prof.push(new THREE.Vector2(5.4 - 2.3 * Math.sin(Math.PI * k * .82), k * 17)); }
+    part(p, new THREE.LatheGeometry(prof, 56), CONCRETE, 5, 0, -4, { side: THREE.DoubleSide, roughness: .85 });
+    accent(p, new THREE.TorusGeometry(3.95, .28, 10, 48), 5, 16.8, -4).rotation.x = Math.PI / 2;
+    puffs(p, 5, 17.5, -4, 3.2);
+    part(p, new THREE.CylinderGeometry(4.6, 4.6, 7, 48), 0xdde3eb, -6, 3.5, 1);
+    part(p, new THREE.SphereGeometry(4.6, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2), 0xe8edf3, -6, 7, 1);
+    accent(p, new THREE.CylinderGeometry(4.65, 4.65, .7, 48), -6, 5.6, 1);
+    part(p, rbox(10, 5, 5.5, .4), 0xb8c3d1, -2, 0, 7.5);
+    windows(p, 9, 1.4, -2, 3, 10.3);
+    part(p, new THREE.CylinderGeometry(.45, .6, 9, 16), STEEL, -10.5, 4.5, -5);
+  })();
+
+  // 석탄: 보일러동 + 톱니 지붕 터빈동 + 줄무늬 굴뚝 2 + 컨베이어 + 저탄
+  (function () {
+    const p = plants["석탄"];
+    part(p, rbox(7, 13, 7, .4), 0xb8c3d1, -6.5, 0, -2);
+    windows(p, 6, 1.2, -6.5, 10.5, 1.55); windows(p, 6, 1.2, -6.5, 7.5, 1.55);
+    part(p, rbox(13, 5.5, 7, .4), 0xc9d2de, 3.5, 0, 2);
+    for (let k = 0; k < 3; k++) {
+      const shape = new THREE.Shape(); shape.moveTo(0, 0); shape.lineTo(4.2, 0); shape.lineTo(0, 2.2); shape.lineTo(0, 0);
+      const g = new THREE.ExtrudeGeometry(shape, { depth: 7, bevelEnabled: false }); g.translate(-2.1, 0, -3.5);
+      accent(p, g, -.6 + k * 4.2, 5.5, 2);
+    }
+    windows(p, 12, 1.3, 3.5, 2.6, 5.55);
+    [-1, 2.4].forEach(x => {
+      part(p, new THREE.CylinderGeometry(.8, 1.15, 21, 24), 0xe8edf3, x, 10.5, -6);
+      [15.5, 19.5].forEach(y => part(p, new THREE.CylinderGeometry(.84 - (y - 10) * .016, .86 - (y - 10) * .016, 1.4, 24), 0xd4473f, x, y, -6));
+      puffs(p, x, 21.6, -6, 2.4, 0x9aa4b2);
+    });
+    const conv = part(p, new THREE.BoxGeometry(13, .6, 1.4), STEEL, 7, 6, -5.5); conv.rotation.z = -.5;
+    for (let i = 0; i < 9; i++) part(p, new THREE.SphereGeometry(1.1 + rnd() * .5, 12, 8), 0x1f232b, 9 + (i % 3) * 1.8, .9, -9 + Math.floor(i / 3) * 1.6, { roughness: 1 });
+  })();
+
+  // LNG: 대형 저장탱크 2 + 배관 랙 + 복합화력동 + 배열회수 굴뚝 2
+  (function () {
+    const p = plants["LNG"];
+    [[-6, -4], [3.5, -5.5]].forEach(([x, z]) => {
+      part(p, new THREE.CylinderGeometry(4.4, 4.4, 8.5, 48), 0xe8edf3, x, 4.25, z, { metalness: .25, roughness: .4 });
+      const cap = part(p, new THREE.SphereGeometry(4.4, 48, 16, 0, Math.PI * 2, 0, Math.PI / 2), 0xdde3eb, x, 8.5, z, { metalness: .25, roughness: .4 });
+      cap.scale.y = .32;
+      accent(p, new THREE.TorusGeometry(4.45, .22, 8, 48), x, 6, z).rotation.x = Math.PI / 2;
+    });
+    part(p, new THREE.BoxGeometry(16, .5, 1.6), STEEL, -1, 5.2, 2.2);
+    [-8, -3, 2, 6].forEach(x => part(p, new THREE.CylinderGeometry(.22, .22, 5.2, 8), STEEL, x, 2.6, 2.2));
+    [-.4, .4].forEach(dz => part(p, new THREE.CylinderGeometry(.3, .3, 16, 12), 0xc08457, -1, 5.75, 2.2 + dz).rotation.z = Math.PI / 2);
+    part(p, rbox(11, 5, 5.5, .4), 0xb8c3d1, 2.5, 0, 7);
+    windows(p, 10, 1.3, 2.5, 2.8, 9.8);
+    [6.5, 9].forEach(x => { part(p, new THREE.CylinderGeometry(.75, .9, 12, 20), STEEL, x, 6, 3.5); puffs(p, x, 12.3, 3.5, 1.6); });
+  })();
+
+  // 수력: 곡면 댐 + 수문 + 저수지 + 발전동 + 흘러내리는 물
+  const fallTex = (() => { const c = document.createElement("canvas"); c.width = 32; c.height = 128; const x = c.getContext("2d");
+    x.fillStyle = "#3d8fd6"; x.fillRect(0, 0, 32, 128);
+    for (let i = 0; i < 40; i++) { x.fillStyle = `rgba(255,255,255,${.35 + rnd() * .5})`; x.fillRect(rnd() * 32, rnd() * 128, 1.5, 12 + rnd() * 16); }
+    const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; })();
+  (function () {
+    const p = plants["수력"];
+    part(p, new THREE.CylinderGeometry(26, 26, 10, 64, 1, true, Math.PI * .91, Math.PI * .18), 0xc9d2de, 0, 5, 22, { side: THREE.DoubleSide });
+    part(p, new THREE.BoxGeometry(17, 1, 2.6), 0xb8c3d1, 0, 10.4, -3.6);
+    [-4.5, 0, 4.5].forEach(x => accent(p, new THREE.BoxGeometry(2.4, 3.2, .5), x, 7.6, -2.8));
+    const water = new THREE.Mesh(new THREE.BoxGeometry(18, 8.6, 7), new THREE.MeshStandardMaterial({ color: 0x1f5f99, roughness: .15, metalness: .4, transparent: true, opacity: .9 }));
+    water.position.set(0, 4.3, -8.5); p.top.add(water);
+    const fallM = new THREE.MeshBasicMaterial({ map: fallTex, transparent: true, opacity: 0 });
+    [-4.5, 0, 4.5].forEach(x => { const f = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 7.4), fallM); f.position.set(x, 3.8, -2.4); f.rotation.x = -.12; p.top.add(f); });
+    part(p, rbox(15, 3.4, 5, .4), 0xb8c3d1, 0, 0, 3.5);
+    windows(p, 13, 1.1, 0, 1.8, 6.05);
+    const river = new THREE.Mesh(new THREE.BoxGeometry(8, .3, 4), new THREE.MeshStandardMaterial({ color: 0x2a6fb0, roughness: .2, transparent: true, opacity: .8 }));
+    river.position.set(0, .2, 8.2); p.top.add(river);
+    p.fall = fallM;
+  })();
+
+  // 태양광: 프레임 있는 패널 배열 + 인버터
+  (function () {
+    const p = plants["태양광"];
+    const cell = (() => { const c = document.createElement("canvas"); c.width = c.height = 64; const x = c.getContext("2d");
+      x.fillStyle = "#1c3d7a"; x.fillRect(0, 0, 64, 64); x.strokeStyle = "#7ea6e6"; x.lineWidth = 1.5;
+      for (let i = 0; i <= 8; i++) { x.beginPath(); x.moveTo(i * 8, 0); x.lineTo(i * 8, 64); x.stroke(); }
+      for (let i = 0; i <= 4; i++) { x.beginPath(); x.moveTo(0, i * 16); x.lineTo(64, i * 16); x.stroke(); }
+      return new THREE.CanvasTexture(c); })();
+    const pm = new THREE.MeshStandardMaterial({ map: cell, roughness: .25, metalness: .5, emissive: 0xffe08a, emissiveIntensity: 0, transparent: true });
+    p.mats.push(pm); p.panel = pm;
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+      const g = new THREE.Group(); g.position.set(-7.5 + c * 6.2, 2, -6 + r * 5); g.rotation.x = -.55; p.top.add(g);
+      const pn = new THREE.Mesh(new THREE.BoxGeometry(5.6, .18, 3.6), pm); pn.castShadow = true; g.add(pn);
+      const fr = new THREE.Mesh(new THREE.BoxGeometry(5.8, .12, 3.8), std(STEEL, { transparent: true })); fr.position.y = -.12; g.add(fr);
+      part(p, new THREE.CylinderGeometry(.12, .12, 2, 8), STEEL, -7.5 + c * 6.2, 1, -6 + r * 5);
+    }
+    part(p, rbox(3, 2.4, 2.2, .3), 0xb8c3d1, 9.5, 0, 5);
+    accent(p, new THREE.BoxGeometry(3.05, .4, 2.25), 9.5, 2.1, 5);
+  })();
+
+  // 풍력: 언덕 + 날렵한 터빈 3
+  const rotors = [];
+  (function () {
+    const p = plants["풍력"];
+    const hill = part(p, new THREE.SphereGeometry(13, 40, 16, 0, Math.PI * 2, 0, Math.PI / 2), 0x2a3a2e, 0, 0, -2, { roughness: 1 });
+    hill.scale.y = .22;
+    const blade = new THREE.Shape(); blade.moveTo(0, 0); blade.quadraticCurveTo(.9, 2, .35, 9); blade.lineTo(0, 9.2); blade.quadraticCurveTo(-.25, 3, 0, 0);
+    const bladeGeo = new THREE.ExtrudeGeometry(blade, { depth: .12, bevelEnabled: false });
+    [[-6, -2, 20], [1, -5, 23], [7, 1, 18]].forEach(([x, z, h]) => {
+      const y0 = 2.6 - Math.hypot(x, z + 2) * .12;
+      part(p, new THREE.CylinderGeometry(.28, .62, h, 20), 0xf1f4f8, x, y0 + h / 2, z);
+      part(p, rbox(1.4, 1.2, 3, .4), 0xf1f4f8, x, y0 + h - .5, z);
+      const hub = new THREE.Group(); hub.position.set(x, y0 + h + .1, z + 1.7); p.top.add(hub);
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(.45, 1, 16), std(0xf1f4f8, { transparent: true })); cone.rotation.x = Math.PI / 2; cone.position.z = .4; hub.add(cone);
+      for (let k = 0; k < 3; k++) {
+        const arm = new THREE.Group(); arm.rotation.z = k * Math.PI * 2 / 3; hub.add(arm);
+        const b = new THREE.Mesh(bladeGeo, std(0xf1f4f8, { transparent: true })); b.castShadow = true; arm.add(b);
+      }
+      accent(p, new THREE.BoxGeometry(1.45, .3, 3.05), x, y0 + h + .25, z);
+      rotors.push(hub);
+    });
+  })();
+
+  // ESS: 컨테이너형 배터리 4동 (분홍 띠 = 충·방전 중) + 변압기
+  (function () {
+    const p = plants["ESS"];
+    for (let i = 0; i < 4; i++) {
+      const x = -8.5 + i * 5.2;
+      part(p, rbox(4.2, 5, 9, .3), 0xdde3eb, x, 0, -2);
+      accent(p, new THREE.BoxGeometry(4.25, .5, 9.05), x, 4, -2);
+      for (let k = 0; k < 3; k++) part(p, new THREE.BoxGeometry(.2, 3, .8), STEEL, x + 2.15, 1.8, -5 + k * 3);
+    }
+    part(p, rbox(4, 4, 3.5, .3), 0xb8c3d1, 8.5, 0, 5);
+    part(p, new THREE.CylinderGeometry(.3, .3, 3, 10), STEEL, 7.5, 5.5, 5);
+    part(p, new THREE.CylinderGeometry(.3, .3, 3, 10), STEEL, 9.5, 5.5, 5);
+  })();
+
+  // 도시 (수요): 빌딩 숲. 옥상 등 = 예비율 알람 색
+  const cityLights = [];
+  (function () {
+    const p = plants["도시"];
+    [[-8, -6, 16], [-2, -7, 24], [5, -5, 19], [-7, 2, 10], [0, 1, 14], [7, 3, 11], [-2, 8, 7], [6, 8.5, 6]].forEach(([x, z, h]) => {
+      part(p, rbox(5, h, 5, .3), 0xc9d2de, x, 0, z);
+      for (let y = 2.5; y < h - 1; y += 3) windows(p, 4.2, 1.1, x, y, z + 2.55);
+      const m = new THREE.MeshStandardMaterial({ color: 0x19e6c1, emissive: 0x19e6c1, emissiveIntensity: .8 });
+      const light = new THREE.Mesh(new THREE.BoxGeometry(5.05, .4, 5.05), m); light.position.set(x, h - .1, z); p.top.add(light);
+      cityLights.push(m);
+    });
+  })();
+
+  // VPP 관제센터: 둥근 받침 + 링 + 빛나는 원통(윗면 번개 표시). 색 = 예비율 알람 색
+  const hub = { cur: 0, target: 1, color: new THREE.Color(0x19e6c1), blink: false };
+  (function () {
+    const g = new THREE.Group(); g.position.copy(HUB); scene.add(g);
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(17, 18, 1.6, 72), std(0x33373d, { roughness: .85 }));
+    pad.position.y = .8; pad.receiveShadow = true; g.add(pad);
+    const ringM = new THREE.MeshBasicMaterial({ color: 0x19e6c1, transparent: true, opacity: .6 });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(13.5, .35, 12, 96), ringM);
+    ring.rotation.x = Math.PI / 2; ring.position.y = 1.8; g.add(ring); hub.ring = ringM;
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(8.5, 8.5, 6, 72),
+      std(0x19e6c1, { emissive: 0x19e6c1, emissiveIntensity: .8, roughness: .3 }));
+    body.position.y = 4.6; body.castShadow = true; g.add(body); hub.sign = body.material;
+    const bolt = (() => {
+      const c = document.createElement("canvas"); c.width = c.height = 256; const x = c.getContext("2d");
+      x.fillStyle = "#0d6b5b"; x.fillRect(0, 0, 256, 256); x.fillStyle = "#ffffff"; x.beginPath();
+      [[146, 34], [74, 140], [122, 140], [104, 222], [184, 108], [134, 108]].forEach(([u, w], i) => i ? x.lineTo(u, w) : x.moveTo(u, w));
+      x.closePath(); x.fill(); return new THREE.CanvasTexture(c); })();
+    const topM = new THREE.MeshStandardMaterial({ map: bolt, emissive: 0xffffff, emissiveMap: bolt, emissiveIntensity: 1 });
+    const top = new THREE.Mesh(new THREE.CircleGeometry(8.5, 72), topM); top.rotation.x = -Math.PI / 2; top.position.y = 7.62; g.add(top);
+    hub.win = topM;
+    hub.pt = new THREE.Vector3(HUB.x, 8, HUB.z);
+  })();
+
+  // 전력선: 발전소·ESS → 관제센터, 관제센터 → 도시 (바닥을 따라 휘는 선 + 흐르는 빛)
+  const flows = [];
+  function line(from, to, p, reverse = false) {
+    const a = from.clone(); a.y = .5; const b = to.clone(); b.y = .5;
+    const mid = new THREE.Vector3(a.x, .5, b.z + (a.z - b.z) * .35);
+    const curve = new THREE.QuadraticBezierCurve3(a, mid, b);
+    const lineM = new THREE.MeshBasicMaterial({ color: OFF, transparent: true, opacity: .95 });
+    scene.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 60, .55, 8, false), lineM));
+    const dots = [];
+    for (let i = 0; i < 10; i++) {
+      const d = new THREE.Mesh(new THREE.SphereGeometry(.85, 10, 8), new THREE.MeshBasicMaterial({ color: 0xc8fff3, transparent: true, opacity: 0 }));
+      scene.add(d); dots.push({ d, t: i / 10 });
+    }
+    flows.push({ p, curve, dots, lineM, reverse });
+  }
+  ["원자력", "석탄", "LNG", "수력", "태양광", "풍력"].forEach(name => {
+    const p = plants[name], b = HUB.clone(); b.x += (p.pos.x - HUB.x) * .45; b.z += 16;
+    line(p.pos, b, p);
+  });
+  line(plants.ESS.pos.clone().add(new THREE.Vector3(-14, 0, 0)), HUB.clone().add(new THREE.Vector3(17, 0, 4)), plants.ESS);
+  line(HUB.clone().add(new THREE.Vector3(-17, 0, 4)), plants["도시"].pos.clone().add(new THREE.Vector3(14, 0, 0)), plants["도시"]);
+
+  // ── 위기 연출 ──
+  // 폭염: 하늘의 해 + 주황빛 강한 햇빛 + 바닥 열기 + 위로 일렁이는 아지랑이 띠 (+ 화면 왜곡 필터)
+  const fx = { heat: 0, out: 0, ramp: 0, flicker: 0 };
+  const HEAT_BG = new THREE.Color(0x5a3418), CLOUD_BG = new THREE.Color(0x1f2328);
+  const WHITE = new THREE.Color(0xffffff), HEAT_SUN = new THREE.Color(0xffb36b);
+  const add = (o) => { scene.add(o); return o; };
+  const hazeTex = (() => {  // 가늘게 물결치는 열기 줄무늬
+    const c = document.createElement("canvas"); c.width = 64; c.height = 256; const x = c.getContext("2d");
+    for (let i = 0; i < 16; i++) {
+      x.strokeStyle = `rgba(255,${200 + (rnd() * 40 | 0)},${150 + (rnd() * 60 | 0)},${.1 + rnd() * .18})`;
+      x.lineWidth = 2 + rnd() * 3; x.beginPath();
+      const y0 = rnd() * 256;
+      for (let k = 0; k <= 64; k += 4) { const yy = y0 + Math.sin(k / 9 + i) * 6; if (k) x.lineTo(k, yy); else x.moveTo(k, yy); }
+      x.stroke();
+    }
+    const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; return tex; })();
+  const hazeM = new THREE.MeshBasicMaterial({ map: hazeTex, transparent: true, opacity: 0, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+  const hazes = [];
+  ORDER.forEach(n => {  // 발전소마다 앞쪽에 열기 띠
+    const p = plants[n].pos;
+    const m = add(new THREE.Mesh(new THREE.PlaneGeometry(30, 20), hazeM)); m.position.set(p.x, 10, p.z + 12); hazes.push(m);
+  });
+  // 화면 전체 아지랑이: 장면을 텍스처로 그린 뒤, 아래쪽일수록 세게 물결치는 셰이더로 다시 그린다 (heatShader).
+  // SVG 필터는 매 프레임 캔버스를 CPU 로 읽어 와 느리므로 쓰지 않는다
+  const RT = (renderer.capabilities.isWebGL2 && THREE.WebGLMultisampleRenderTarget)
+    ? THREE.WebGLMultisampleRenderTarget : THREE.WebGLRenderTarget;
+  const heatTarget = new RT(1, 1);
+  const fitTarget = () => { const pr = renderer.getPixelRatio(); heatTarget.setSize(Math.max(1, W() * pr | 0), Math.max(1, H() * pr | 0)); };
+  fitTarget();
+  const heatShader = new THREE.ShaderMaterial({
+    uniforms: { tex: { value: heatTarget.texture }, t: { value: 0 }, amt: { value: 0 }, aspect: { value: 1 } },
+    depthTest: false, depthWrite: false,
+    vertexShader: "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+    fragmentShader: `uniform sampler2D tex; uniform float t; uniform float amt; uniform float aspect; varying vec2 vUv;
+      void main() {
+        float low = 1.0 - vUv.y;                       // 화면 아래(바닥)일수록 세게 일렁인다
+        float w = amt * (0.0007 + 0.0028 * low * low);
+        vec2 o = vec2(sin(vUv.y * 95.0 + t * 5.5) + 0.6 * sin(vUv.y * 41.0 - t * 3.7 + vUv.x * 9.0),
+                      0.5 * sin(vUv.x * 70.0 + t * 4.3)) * w;
+        vec4 c = texture2D(tex, vUv + o);
+        c.rgb += vec3(0.16, 0.06, 0.0) * amt * low;    // 바닥 쪽 열기 (아래일수록 붉게 달아오른다)
+        // 왼쪽 위의 해 (번지는 빛 없이 원판만)
+        vec2 sp = vec2(0.09, 0.76);
+        float d = distance(vec2(vUv.x * aspect, vUv.y), vec2(sp.x * aspect, sp.y));
+        c.rgb = mix(c.rgb, vec3(1.0, 0.93, 0.7), amt * step(d, 0.045));              // 해
+        gl_FragColor = c;
+      }`,
+  });
+  const postScene = new THREE.Scene(), postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), heatShader));
+
+  // 발전소 탈락: 탈락한 발전소에 빨간 경보등(깜빡임 + 붉은 조명), 불빛이 깜빡이다 어두워진다
+  const alarm = add(new THREE.Group());
+  const beaconM = new THREE.MeshStandardMaterial({ color: 0xff5d5d, emissive: 0xff2a2a, emissiveIntensity: 0, transparent: true, opacity: 0 });
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(1.4, 16, 12), beaconM);
+  beacon.position.set(-2, 8.2, 7.5); alarm.add(beacon);
+  const alarmLight = new THREE.PointLight(0xff3b3b, 0, 80);
+  alarmLight.position.set(-2, 16, 6); alarm.add(alarmLight);
+
+  // 재생에너지 램프다운: 태양광 단지 위로 구름이 몰려와 그림자를 드리운다 (해 방향 보정해 그림자가 단지에 떨어지게)
+  // 태양광 단지 위치 + 해 방향 보정 (-16, +18) → 그림자가 단지에 떨어진다
+  const clouds = add(new THREE.Group());
+  clouds.position.set(plants["태양광"].pos.x - 16, 30, plants["태양광"].pos.z + 18); clouds.visible = false;
+  const cloudM = new THREE.MeshStandardMaterial({ color: 0xe9edf2, emissive: 0x5a616b, emissiveIntensity: .6,
+    roughness: 1, transparent: true, opacity: 0 });
+  for (let c = 0; c < 4; c++) {
+    const g = new THREE.Group(); g.position.set(-18 + c * 12, rnd() * 3, -6 + rnd() * 10); clouds.add(g);
+    for (let i = 0; i < 6; i++) {
+      const s = new THREE.Mesh(new THREE.SphereGeometry(3.4 + rnd() * 3, 14, 10), cloudM);
+      s.position.set((rnd() - .5) * 11, rnd() * 3, (rnd() - .5) * 6); s.castShadow = true; g.add(s);
+    }
+  }
+
+  function pickTrip(name) {
+    if (!outage || !canTrip(name, state.h)) return;
+    state.trip = name;
+    update();
+  }
+  let down = null;  // 드래그(회전)와 클릭을 구분한다
+  canvas.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+  canvas.addEventListener("pointerup", e => {
+    if (!outage || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+    const r = canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
+    ray.setFromCamera({ x: (e.clientX - r.left) / r.width * 2 - 1, y: -(e.clientY - r.top) / r.height * 2 + 1 }, camera);
+    const hit = ray.intersectObjects(Object.keys(GROUP).map(n => plants[n].g), true)[0];
+    if (!hit) return;
+    let o = hit.object;
+    while (o && !Object.keys(GROUP).some(n => plants[n].g === o)) o = o.parent;
+    if (o) pickTrip(Object.keys(GROUP).find(n => plants[n].g === o));
+  });
+
+  let dayMix = -1, night = false, windRate = .3, outage = false, heat = false, ramp = false, applied = false;
+  let tripTarget = null;  // 지금 탈락 연출을 받는 발전소 이름
+  function apply(st) {
+    const first = !applied; applied = true;
+    const h = st.h, hour = ok ? HRS[h] : null;
+    night = h < 7 || h > 18;
+    const cur = ok ? current(h) : { level: "none", demand: null, pct: null };
+    const levelColor = LEVEL_COLOR[cur.level];
+    const fxNow = ok ? effect() : null;
+    outage = !!fxNow && fxNow.kind === "outage";
+    const target = outage ? tripName(h) : null;
+    if (target && target !== tripTarget) fx.flicker = 1.6;  // 막 탈락하면 1.6초 동안 불빛이 깜빡인다
+    tripTarget = target;
+    if (target) alarm.position.copy(plants[target].pos);
+    heat = !!fxNow && fxNow.kind === "heat";
+    ramp = !!fxNow && fxNow.kind === "ramp";
+    const max = Math.max(1, ...["원자력", "석탄", "LNG", "수력", "태양광", "풍력"].map(n => ok ? (supply(n, h).mw || 0) : 0));
+    ["원자력", "석탄", "LNG", "수력", "태양광", "풍력", "ESS"].forEach(name => {
+      const p = plants[name], s = ok ? supply(name, h) : { mw: 0, cap: 0, on: 0, units: 0 };
+      const mw = s.mw || 0;
+      const on = s.ess ? Math.abs(mw) > 1 : mw > 1 && (s.renew || s.on > 0);
+      p.on = on;
+      p.target = on ? .35 + .65 * Math.min(1, Math.abs(mw) / max) : 0;
+      if (s.tripped) p.target = .12;  // 탈락: 그 발전소 단지가 어두워진다 (연기·불빛이 거의 멈춤)
+      p.tfill = on && s.cap ? Math.max(.05, Math.min(1, Math.abs(mw) / s.cap)) : 0;
+      if (first) p.fill = p.tfill;
+      p.reverse = s.ess && mw < -1;  // 충전이면 관제센터 → ESS 로 흐른다
+    });
+    if (first) plants.ESS.fill = plants.ESS.tfill;
+    // 도시: 불빛 = 예비율 알람 색
+    const city = plants["도시"];
+    city.on = ok; city.target = ok ? 1 : 0;
+    cityLights.forEach(m => { m.color.set(levelColor); m.emissive.set(levelColor); });
+    windRate = ok && hour.wind_mw ? .4 + 3 * Math.min(1, hour.wind_mw / 1500) : .2;
+    hub.target = ok ? 1 : .15;
+    hub.color.set(levelColor); hub.blink = cur.level === "critical";
+  }
+  window.vppHooks.push(apply);
+
+  const v = new THREE.Vector3(), clock = new THREE.Clock(), gray = new THREE.Color(0x4b5058), RED = new THREE.Color(0xff5d5d);
+  function tick() {
+    const dt = Math.min(.05, clock.getDelta()), t = clock.elapsedTime, k = Math.min(1, dt * 2.6);
+    const goal = night ? 0 : 1;
+    dayMix = dayMix < 0 ? goal : dayMix + (goal - dayMix) * k;
+    fx.heat += ((heat ? 1 : 0) - fx.heat) * k; fx.ramp += ((ramp ? 1 : 0) - fx.ramp) * k;
+    fx.out += ((outage ? 1 : 0) - fx.out) * k; fx.flicker = Math.max(0, fx.flicker - dt);
+    scene.background.copy(bgNight).lerp(bgDay, dayMix).lerp(HEAT_BG, .6 * fx.heat).lerp(CLOUD_BG, .45 * fx.ramp);
+    scene.fog.color.copy(scene.background);
+    hemi.intensity = .45 + .3 * dayMix + .25 * fx.heat - .15 * fx.ramp;
+    sun.intensity = (.45 + .4 * dayMix) * (1 - .4 * fx.ramp) + .7 * fx.heat;
+    sun.color.copy(WHITE).lerp(HEAT_SUN, fx.heat);
+    // 폭염: 해가 뜨고 아지랑이 띠가 위로 흐르며 화면이 일렁인다
+    hazeM.opacity = .8 * fx.heat; hazeTex.offset.y -= dt * .35 * fx.heat;
+    hazes.forEach((m, i) => { m.lookAt(camera.position.x, m.position.y, camera.position.z); m.scale.x = 1 + .06 * Math.sin(t * 3 + i); });
+    heatShader.uniforms.t.value = t; heatShader.uniforms.amt.value = fx.heat;
+    heatShader.uniforms.aspect.value = W() / Math.max(1, H());
+    // 탈락: 경보등이 빠르게 깜빡이며 붉은 빛을 뿌린다
+    const alarm = fx.out * (Math.sin(t * 9) > 0 ? 1 : .15);
+    beaconM.opacity = fx.out; beaconM.emissiveIntensity = 2.2 * alarm; alarmLight.intensity = 3.2 * alarm;
+    // 램프다운: 구름이 천천히 흘러가며 태양광 단지를 가린다
+    clouds.visible = fx.ramp > .01; cloudM.opacity = .9 * fx.ramp;
+    clouds.children.forEach((g, i) => {  // 흘러가 사라지지 않고 단지 위에 머문다
+      if (g.userData.x == null) g.userData.x = g.position.x;
+      g.position.x = g.userData.x + Math.sin(t * .35 + i) * 1.6; g.position.y = Math.sin(t * .5 + i * 2) * .6;
+    });
+    const blinkOn = Math.sin(t * 6) > 0 ? 1 : .25;
+    ORDER.forEach(name => {
+      const p = plants[name];
+      p.cur += (p.target - p.cur) * k;
+      const glow = p.cur * (.9 + .1 * Math.sin(t * 2.2 + p.pos.x));
+      p.accents.forEach(m => { m.emissiveIntensity = glow * 1.1; m.color.copy(gray).lerp(p.color, Math.min(1, p.cur * 1.8)); });
+      const bad = name === tripTarget;
+      p.trim.color.copy(OFF).lerp(bad ? RED : TEAL, bad ? 1 : Math.min(1, p.cur * 1.8));
+      p.trim.emissive.copy(bad ? RED : TEAL);
+      p.trim.emissiveIntensity = bad ? 1.2 * blinkOn : glow * 1.2;
+      const flick = name === tripTarget && fx.flicker > 0 ? (Math.random() > .5 ? 2.2 : .05) : 1;
+      p.wins.forEach(m => { m.emissiveIntensity = glow * (1.4 - .5 * dayMix) * flick; });
+      if (p.fall) { p.fall.opacity = .9 * Math.min(1, p.cur * 1.8); fallTex.offset.y -= dt * 1.4 * p.cur; }
+      if (p.panel) p.panel.emissiveIntensity = .18 * glow * dayMix;
+      if (p.fluid) {
+        p.fill += (p.tfill - p.fill) * k;
+        p.fluid.visible = p.fill > .01;
+        p.fluid.scale.x = Math.max(.01, p.battL * p.fill); p.fluid.position.x = -p.battL / 2 + p.battL / 2 * p.fill;
+      }
+      p.smoke.forEach(q => {
+        q.t = (q.t + dt * .16) % 1;
+        q.s.position.set(q.b.x + q.t * 3.2, q.b.y + q.t * 7.5, q.b.z);
+        q.s.scale.setScalar(q.size * (.5 + q.t * 1.15)); q.s.material.opacity = .8 * p.cur * Math.sin(Math.PI * q.t);
+      });
+    });
+    const cityBlink = hub.blink ? blinkOn : 1;
+    cityLights.forEach(m => { m.emissiveIntensity = .9 * plants["도시"].cur * cityBlink; });
+    // 램프다운: 바람도 멎는다 — 풍차가 서서히 멈춘다
+    rotors.forEach(r => { r.rotation.z += dt * windRate * (1 - fx.ramp); });
+    flows.forEach(f => {
+      const cut = f.p.name === tripTarget;  // 탈락: 그 발전소 전력선이 빨갛게 끊긴다
+      const tint = f.p.name === "도시" ? hub.color : cut ? RED : TEAL;
+      f.lineM.color.copy(OFF).lerp(tint, cut ? .9 * (Math.sin(t * 9) > 0 ? 1 : .4) : Math.min(1, f.p.cur * 1.6) * .85);
+      f.dots.forEach(dd => {
+        dd.t = (dd.t + dt * (.1 + .3 * f.p.cur)) % 1;
+        dd.d.position.copy(f.curve.getPointAt(f.p.reverse ? 1 - dd.t : dd.t));
+        dd.d.material.opacity = f.p.on && !cut ? Math.min(1, f.p.cur * 1.8) * Math.sin(dd.t * Math.PI) : 0;
+      });
+    });
+    hub.cur += (hub.target - hub.cur) * k;
+    const hb = hub.blink ? blinkOn : 1;
+    hub.ring.color.copy(hub.color); hub.ring.opacity = .9 * hub.cur * hb;
+    hub.sign.color.copy(hub.color); hub.sign.emissive.copy(hub.color); hub.sign.emissiveIntensity = .75 * hub.cur * hb;
+    hub.win.emissiveIntensity = .9 * hub.cur;
+    controls.update();
+    if (fx.heat > .02) {  // 폭염일 때만 후처리 (평소엔 바로 그린다)
+      renderer.setRenderTarget(heatTarget); renderer.render(scene, camera);
+      renderer.setRenderTarget(null); renderer.render(postScene, postCam);
+    } else renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+  window.addEventListener("resize", () => { renderer.setSize(W(), H(), false); camera.aspect = W() / H(); camera.updateProjectionMatrix(); fitTarget(); });
+  tick();
+})();
+</script>
+<script>update();</script>
+</body>
+</html>

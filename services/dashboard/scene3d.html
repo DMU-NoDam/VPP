@@ -348,8 +348,7 @@ const scene3d = (function build() {
   const scene = new THREE.Scene();
   const bgDay = new THREE.Color(0x2a2d32), bgNight = new THREE.Color(0x1a1c1f);
   const TEAL = new THREE.Color(0x19e6c1), OFF = new THREE.Color(0x3a3f46);
-  scene.background = bgDay.clone();
-  scene.fog = new THREE.Fog(scene.background, 220, 420);
+  scene.background = bgDay.clone();  // 안개 없음 — 멀리 있는 단지도 또렷하게
 
   // 왼쪽 앞에서 비스듬히 내려다보는 관제 화면 시점 (좁은 화각 = 아이소메트릭에 가깝게)
   const camera = new THREE.PerspectiveCamera(26, W() / H(), 1, 1200);
@@ -671,7 +670,7 @@ const scene3d = (function build() {
     const dt = Math.min(.05, clock.getDelta()), t = clock.elapsedTime, k = Math.min(1, dt * 2.6);
     const goal = night ? 0 : 1;
     dayMix = dayMix < 0 ? goal : dayMix + (goal - dayMix) * k;
-    scene.background.copy(bgNight).lerp(bgDay, dayMix); scene.fog.color.copy(scene.background);
+    scene.background.copy(bgNight).lerp(bgDay, dayMix);
     hemi.intensity = .45 + .3 * dayMix; sun.intensity = .45 + .4 * dayMix;
     ORDER.forEach(name => {
       const p = plants[name];

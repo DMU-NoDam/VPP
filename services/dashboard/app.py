@@ -4,11 +4,11 @@
 config/dashboard.yaml 에 있다.
 
 페이지 구성:
-    통합 관제      스크롤 없이 한 화면 — 수급 게이지·알람, Merit Order, 최적화 결과,
-                   탄소 추이, ESS, 위기 시나리오 (CLAUDE.md 최종 결과물 4·기능 요구 10)
+    통합 관제      3D 전력망 한 화면 (page_vpp_view) — 수급 게이지·알람, Merit Order,
+                   최적화 결과, 탄소 추이, ESS, 위기 시나리오 (CLAUDE.md 최종 결과물 4·기능 요구 10)
+                   예전 2D 화면 page_overview 는 메뉴에서 뺐다 (코드만 남음)
     분석 상세      168h 예측·성능 지표, 최적화 상세, 위기 시나리오 게이지, 배출 내역
     시간대 데이터  KPX 실측, 출력 히트맵, 시간대 상세표·CSV
-    시나리오 생성기 page_scenarios.py
     Two-Stage 테스트 page_stochastic_test.py — RP·EV·EEV·WS 비교, VSS 판정
 사이드바의 관측 시각·조정값은 앞의 세 페이지가 함께 쓴다 (main 에서 한 번 그린다).
 
@@ -23,7 +23,6 @@ config/dashboard.yaml 에 있다.
                                                        ESS 충방전·피크 감소 (peak_shaving 모드),
                                                        탄소 ESS 전/후·Rule-based 대비 (use_ess 끔)
                   GET  /api/v1/dispatch/stochastic/latest  VSS (미리 계산, StochasticLatest)
-                  POST /api/v1/scenarios               시나리오 생성기 페이지 (page_scenarios.py)
 응답이 없거나 계약이 아직 없는 패널은 목업으로 그린다. 서비스 응답을 쓴 패널에는 LIVE,
 목업으로 그린 패널에는 목업 태그를 단다 (ui.source_tag, ui.mock_tag).
 
@@ -38,6 +37,7 @@ MILP 계획은 forecast_api Day-ahead 예측(못 받으면 수집 데이터의 �
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -52,9 +52,12 @@ from pandas.io.formats.style import Styler
 from plotly.subplots import make_subplots
 from streamlit.delta_generator import DeltaGenerator
 
+import analysis_view
 import logic
-import page_scenarios
+import page_analysis_view as an_page  # 같은 이름의 페이지 함수(page_analysis_view)와 겹치지 않게
 import page_stochastic_test
+import page_vpp_view as vpp_page  # 같은 이름의 페이지 함수(page_vpp_view)와 겹치지 않게
+import vpp_view
 from logic import API_PREFIX, ApiResult, Settings
 from ui import (
     C_BG,
@@ -772,7 +775,8 @@ def build_context(overview: bool | None = None) -> Context:
     real = real_mix(urls["collector"]) if health["collector"].ok else None
     default_day = real.day if real else None
     if overview:
-        start, end = render_overview_sidebar(settings, health, default_day)
+        start, end = render_overview_sidebar(
+            settings, health, default_day, st.session_state.get("vpp_show_period", True))
         hour, adjust = _overview_assumptions(settings)
     else:
         hour, (start, end), adjust = render_sidebar(settings, health, default_day)
@@ -1337,10 +1341,16 @@ OVERVIEW_CSS = """
 
 def render_overview_sidebar(
     settings: Settings, health: dict[str, ApiResult], default_day: date | None = None,
+    show_period: bool = True,
 ) -> tuple[date, date]:
-    """통합 관제 사이드바: 분석 기간 · 보기 설정 · 서비스 상태만 둔다. 분석 기간을 돌려준다."""
+    """통합 관제 사이드바: 분석 기간 · 보기 설정 · 서비스 상태만 둔다. 분석 기간을 돌려준다.
+
+    show_period=False 면 분석 기간을 그리지 않고 (default_day, default_day) 를 돌려준다 —
+    지금 메뉴의 분석 기간은 분석 페이지 안에 있다.
+    """
     with st.sidebar:
-        period = render_period_input(default_day)
+        first = default_day or date.today()
+        period = render_period_input(default_day) if show_period else (first, first)
         st.toggle("큰 단위로 보기 (GW · 억원 · 천t)", value=True, key="compact_units")
         # 알람 기준은 예비율 링 옆 범례에 이미 있다
         _render_service_status(settings, health, alarm_note=False)
@@ -1477,6 +1487,142 @@ def page_overview() -> None:
         with c3:
             render_crisis_card(ctx)
     html(OVERVIEW_CSS)  # 맨 끝에 둔다 — 맨 위에 두면 빈 요소가 카드 간격만큼 자리를 차지한다
+
+
+# ── 통합 관제 (3D) ───────────────────────────────────────────────────────────
+
+
+@st.cache_data
+def unit_specs() -> dict[str, tuple[str, float]]:
+    """generators.yaml 유닛 사양 (발전원별 전체 기수)."""
+    return logic.load_unit_specs()
+
+
+def live_vss(ctx: Context) -> dict | None:
+    """dispatch_api 가 미리 계산한 Two-Stage 결과. 없거나 계산 중이면 None (목업 금지)."""
+    if not ctx.health["dispatch_api"].ok:
+        return None
+    res = fetch_stochastic_latest(ctx.urls["dispatch_api"])
+    try:
+        return logic.parse_stochastic_latest(res.data) if res.ok else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def page_vpp_view() -> None:
+    """통합 관제 (3D) — MILP 급전 계획을 3D 전력망으로 + 과제가 요구하는 나머지 화면 (vpp_view).
+
+    3D·위기는 계획 기준, 실시간 수급 게이지는 collector 실측(통합 관제와 같은 값)이다. MILP 는 통합
+    관제와 같은 호출(기본 계획 + peak_shaving)이라 캐시를 같이 쓴다. 목업은 쓰지 않는다:
+    계획·예측이 없으면 화면이 비어 있다고 말한다.
+    """
+    ctx = _ctx()
+    renew = logic.parse_renewables({})
+    if ctx.health["forecast_api"].ok:
+        res = fetch_forecast(ctx.urls["forecast_api"], ctx.settings.timeout_s)
+        try:
+            if res.ok:
+                renew = logic.parse_renewables(res.data)
+        except (KeyError, TypeError, ValueError):
+            pass
+    smp_res = fetch_collector(ctx.urls["collector"], "smp", 1)
+    smp = logic.latest_row(smp_res) if smp_res.ok else None
+    realtime = logic.latest_supply(fetch_collector(ctx.urls["collector"], "power_demand", 13))
+    # 실시간 수급 확대 화면: 최근 12시간 (5분 x 145행) 실측 예비율을 10분 간격으로
+    trend = logic.supply_trend(fetch_collector(ctx.urls["collector"], "power_demand", 145))
+    view = vpp_view.build_view(milp_result(ctx), renew, unit_specs(), ctx.settings,
+                               (smp or {}).get("smp_won_per_kwh"), ctx.hour,
+                               realtime=realtime, peak=milp_result(ctx, "peak_shaving"),
+                               vss=live_vss(ctx), trend=trend, co2=fuel_co2())
+    vpp_page.render(view)
+
+
+# ── 분석 (탄소·ESS 기간 분석) ────────────────────────────────────────────────
+
+
+@st.cache_data(ttl=CFG.api.ttl_period_s, show_spinner=False)
+def fetch_milp_period(
+    base_url: str, net: tuple[float, ...], start: str,
+) -> tuple[ApiResult, ApiResult]:
+    """POST /dispatch/milp 두 번 — 분석 기간의 실측 순수요를 ESS 있음·없음으로 다시 푼다.
+
+    ESS 는 peak_shaving (피크 감소 KPI 를 재는 모드). ESS 없음은 탄소 비교용. 7일이면 한 번에
+    40초 안팎이라 두 호출을 동시에 보낸다.
+    """
+    def solve(use_ess: bool) -> ApiResult:
+        payload: dict = {"horizon_h": len(net), "net_demand_mw": list(net), "start": start,
+                         "include_units": False, "ess_mode": "peak_shaving", "use_ess": use_ess}
+        return logic.call_api("POST", f"{base_url}{API_PREFIX}/dispatch/milp", payload=payload,
+                              timeout=CFG.api.timeout_period_s)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with_ess, without_ess = pool.map(solve, (True, False))
+    return with_ess, without_ess
+
+
+def _period_label(start: date, end: date) -> str:
+    days = (end - start).days + 1
+    return f"{start:%m/%d} 하루" if days == 1 else f"{start:%m/%d}–{end:%m/%d} · {days}일"
+
+
+def render_analysis_period(last_day: date | None) -> tuple[date, date]:
+    """분석 기간 (과제 모듈 3 입력 "대시보드에서 분석 기간 선택"). 최대 7일, 실측이 있는 날까지."""
+    today = date.today()
+    last = last_day or today
+    picked = st.date_input(
+        "분석 기간 (탄소 · ESS)", value=(last, last), key="analysis_period",
+        min_value=today - timedelta(days=365), max_value=last, format="YYYY-MM-DD",
+        help=f"시작·끝 날짜를 차례로 고른다. 최대 {logic.ANALYSIS_MAX_DAYS}일 — MILP 는 한 번에 "
+             "168시간까지 푼다 (넘으면 끝 날짜 기준으로 자른다). "
+             "실측이 있는 날까지만 고를 수 있다.",
+    )
+    days = list(picked) if isinstance(picked, (tuple, list)) else [picked]
+    if not days:  # 범위를 고르는 도중
+        return last, last
+    return logic.clamp_period(days[0], days[-1], logic.ANALYSIS_MAX_DAYS)
+
+
+def period_analysis(ctx: Context, start: date, end: date) -> dict:
+    """그 기간 실측 순수요로 MILP 를 ESS 있음(peak_shaving)·없음 두 번 풀어 탄소·ESS 를 비교한다."""
+    label, settings = _period_label(start, end), ctx.settings
+    if not ctx.health["collector"].ok:
+        return analysis_view.build_period(settings, label, [], None, None, "collector 응답 없음")
+    if not ctx.health["dispatch_api"].ok:
+        return analysis_view.build_period(settings, label, [], None, None, "dispatch_api 응답 없음")
+    url, span = ctx.urls["collector"], (f"{start} 00:00:00", f"{end} 23:59:59")
+    demand = logic.rows_frame(fetch_collector_range(url, "power_demand", *span), ("demand_mw",))
+    trading = logic.rows_frame(fetch_collector_range(url, "trading_by_fuel", *span),
+                               ("trade_mwh",))
+    net = logic.period_net_demand(demand, trading, start, (end - start).days + 1)
+    if net is None:
+        return analysis_view.build_period(
+            settings, label, [], None, None,
+            "그 기간 실측에 빈 시간이 있어 MILP 에 넣을 수 없습니다 — 다른 기간을 골라 주세요")
+    values, ts = net
+    with st.spinner(f"{label} 실측 수요로 MILP 재계획 중 (ESS 있음·없음 두 번, "
+                    "7일이면 1분 남짓 — 같은 기간은 다음부터 바로)"):
+        results = fetch_milp_period(ctx.urls["dispatch_api"], tuple(values), ts[0].isoformat())
+    plans = []
+    for res in results:
+        try:
+            plans.append(logic.parse_milp(res.data, res.latency_s) if res.ok else None)
+        except (KeyError, TypeError, ValueError):
+            plans.append(None)
+        if plans[-1] is None:
+            return analysis_view.build_period(settings, label, [], None, None,
+                                              f"MILP 재계획 실패 ({res.error or '해 없음'})")
+    return analysis_view.build_period(settings, label, ts, plans[0], plans[1],
+                                      names=COLLECTOR_FUEL_KO)
+
+
+def page_analysis_view() -> None:
+    """분석 — 탄소·ESS 기간 분석 (과제 모듈 3: 분석 기간 → 시간대별 탄소, ESS 충·방전, 피크 감소).
+
+    목업은 쓰지 않는다: 서비스가 없으면 화면이 그 자리에 "응답 없음" 과 이유를 쓴다.
+    """
+    ctx = _ctx()
+    start, end = render_analysis_period(ctx.real.day if ctx.real else None)
+    an_page.render(period_analysis(ctx, start, end))
 
 
 # ── 분석 상세 ────────────────────────────────────────────────────────────────
@@ -1865,24 +2011,22 @@ def _run_pages() -> None:
     """테마 CSS·내비게이션·공용 컨텍스트를 만들고 고른 페이지를 그린다."""
     inject_custom_css()
     nav = st.navigation([
-        st.Page(page_overview, title="통합 관제", icon=":material/monitoring:", default=True),
-        st.Page(page_analysis, title="분석 상세", icon=":material/analytics:",
+        # 통합 관제 = 3D 화면. 예전 2D 통합 관제 화면은 메뉴에서 뺐다
+        st.Page(page_vpp_view, title="통합 관제", icon=":material/monitoring:", default=True),
+        # 탄소·ESS 기간 분석 (과제 모듈 3). 예전 분석 상세·시간대 데이터 탭을 대신한다
+        st.Page(page_analysis_view, title="분석", icon=":material/insights:",
                 url_path="analysis"),
-        st.Page(page_data, title="시간대 데이터", icon=":material/table_chart:",
-                url_path="data"),
-        st.Page(
-            page_scenarios.render, title="시나리오 생성기",
-            icon=":material/stacked_line_chart:", url_path="scenarios",
-        ),
         st.Page(
             page_stochastic_test.render, title="Two-Stage 테스트",
             icon=":material/science:", url_path="stochastic-test",
         ),
     ])
-    # 분석 상세·시간대 데이터만 전체 사이드바를 쓰고, 통합 관제는 간단한 사이드바를 쓴다.
-    st.session_state["vpp_overview"] = nav.url_path not in ("analysis", "data")
+    # 메뉴의 페이지는 모두 간단한 사이드바(보기 설정·서비스 상태)를 쓴다.
+    # 분석 기간은 분석 페이지 안에 있다
+    st.session_state["vpp_overview"] = True
+    st.session_state["vpp_show_period"] = False
     # 사이드바 조정은 페이지 밖(여기)에서 그려야 페이지를 옮겨도 값이 유지된다.
-    if nav.url_path not in ("scenarios", "stochastic-test"):
+    if nav.url_path != "stochastic-test":
         st.session_state["vpp_ctx"] = build_context()
     nav.run()
 
