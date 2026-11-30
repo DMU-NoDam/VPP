@@ -48,7 +48,11 @@
   /* 가운데: 3D 단지 */
   #stage { position: relative; overflow: hidden; }
   #stage canvas { display: block; width: 100%; height: 100%; border-radius: 8px; }
-  #labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  /* 3D 모형 이름표: 이름만 (숫자·지시선 없음). 모형 위를 따라다니고 클릭은 3D 로 지나간다 */
+  #names { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  #names span { position: absolute; left: 0; top: 0; font-size: 11px; font-weight: 700; color: #e8eaed; white-space: nowrap;
+                padding: 1px 8px; border-radius: 999px; background: rgba(21,23,26,.72); border: 1px solid rgba(255,255,255,.14); }
+  #names span.hub { color: #19e6c1; border-color: rgba(25,230,193,.45); }
   /* 위쪽 KPI 줄 */
   #kpis { position: absolute; left: 14px; right: 14px; top: 12px; display: flex; gap: 10px; pointer-events: none; }
   .kpi { flex: 1; display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 6px;
@@ -101,7 +105,7 @@
   #mix { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   #mix #bars { flex: 1; display: flex; flex-direction: column; justify-content: space-evenly; }
   #mix .bar .track { height: 8px; border-radius: 4px; background: var(--panel2); }
-  #mix .bar .fill { background: var(--c); border-radius: 4px;
+  #mix .bar .fill { background: var(--c); border-radius: 4px; transition: width .6s cubic-bezier(.2,.8,.2,1);
                     background-image: linear-gradient(90deg, rgba(0,0,0,.22), rgba(255,255,255,.08)); }
   #mix .bar.total { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
   #mix .bar.total .row b { font-size: 14px; }
@@ -248,7 +252,7 @@
 
   <main id="stage" class="panel">
     <canvas id="c"></canvas>
-    <div id="labels"></div>
+    <div id="names"></div>
     <div id="kpis"></div>
     <div id="banner"></div>
     <div id="controls">
@@ -342,6 +346,20 @@ function slideMarks(root) {
     requestAnimationFrame(() => requestAnimationFrame(() => {
       el.style.transition = "transform .6s cubic-bezier(.2,.8,.2,1)"; el.style.transform = "none";
     }));
+  });
+}
+// 다시 그린 막대(data-w)를 이전 길이에서 새 길이로 늘이고 줄인다 (CSS transition: width)
+const WIDTHS = {};
+function growBars(root) {
+  root.querySelectorAll("[data-w]").forEach(el => {
+    const k = el.dataset.w, w = el.style.width, p = WIDTHS[k];
+    WIDTHS[k] = w;
+    if (p == null || REDUCED || p === w) return;
+    el.style.transition = "none";
+    el.style.width = p;
+    el.getBoundingClientRect();  // 이전 길이를 한 번 그려 둬야 transition 이 시작된다
+    el.style.transition = "";
+    el.style.width = w;
   });
 }
 const shortName = (n) => n.split(" (")[0];
@@ -539,7 +557,7 @@ function renderPanels() {
       : s.renew ? (mw != null && mw < 1 ? (n === "태양광" ? "해 없음" : "바람 없음") : "") : `${s.on}/${s.units}기`) + badge;
     const right = mw == null ? "예측 없음" : `${gwN(`bar-${n}`, mw)}${s.cap ? ` (${nm(`barp-${n}`, ratio * 100, 0)}%)` : ""}`;
     return `<div class="bar"><div class="row"><span><span class="no" style="--c:${COLOR[n]}">${i + 1}</span>${n}<small>${sub}</small></span><b>${right}</b></div>
-      <div class="track"><div class="fill" style="--c:${COLOR[n]};width:${Math.min(100, ratio * 100)}%"></div></div></div>`;
+      <div class="track"><div class="fill" data-w="bar-${n}" style="--c:${COLOR[n]};width:${Math.min(100, ratio * 100)}%"></div></div></div>`;
   }).join("") + (() => {
     // VPP 관제센터 총 공급 = 발전원 출력 합 + ESS 방전 (3D 관제센터로 모이는 전력). 막대 = 수요를 채운 정도
     const total = order().reduce((a, n) => a + Math.max(0, supply(n, h).mw || 0), 0);
@@ -547,7 +565,7 @@ function renderPanels() {
     const pct = need ? total / need * 100 : 0;
     return `<div class="bar total"><div class="row"><span><span class="no" style="--c:${c}">Σ</span>VPP 관제센터 총 공급<small>수요 ${gw(need)}</small></span>
       <b>${gwN("bar-total", total)}</b></div>
-      <div class="track"><div class="fill" style="--c:${c};width:${Math.min(100, pct)}%"></div></div></div>`;
+      <div class="track"><div class="fill" data-w="bar-total" style="--c:${c};width:${Math.min(100, pct)}%"></div></div></div>`;
   })();
 
   // 탄소 24시간 추이 + 지금 시각
@@ -1109,6 +1127,7 @@ function update() {
   }
   animateNums(document);
   slideMarks(document);
+  growBars(document);
 }
 
 const slider = $("hour");
@@ -1437,6 +1456,26 @@ $("play").addEventListener("click", () => {
     hub.pt = new THREE.Vector3(HUB.x, 8, HUB.z);
   })();
 
+  // 모형 이름표: 모형 맨 위 바로 위 점을 매 프레임 화면 좌표로 옮겨 이름만 띄운다
+  const NAME_OF = { 도시: "도시 (수요)" };
+  const nameTags = ORDER.map(n => [NAME_OF[n] || n, new THREE.Box3().setFromObject(plants[n].g).max.y + 2, plants[n].pos, ""])
+    .concat([["VPP 관제센터", 12, HUB, "hub"]])
+    .map(([text, y, at, cls]) => {
+      const el = document.createElement("span"); el.textContent = text; el.className = cls;
+      document.getElementById("names").appendChild(el);
+      return { el, at: new THREE.Vector3(at.x, y, at.z) };
+    });
+  const nameV = new THREE.Vector3();
+  function placeNames() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    nameTags.forEach(({ el, at }) => {
+      nameV.copy(at).project(camera);
+      const show = nameV.z < 1;  // 카메라 뒤로 가면 숨긴다
+      el.style.display = show ? "" : "none";
+      if (show) el.style.transform = `translate(${(nameV.x + 1) / 2 * w}px, ${(1 - nameV.y) / 2 * h}px) translate(-50%, -100%)`;
+    });
+  }
+
   // 전력선: 발전소·ESS → 관제센터, 관제센터 → 도시 (바닥을 따라 휘는 선 + 흐르는 빛)
   const flows = [];
   function line(from, to, p, reverse = false) {
@@ -1661,6 +1700,7 @@ $("play").addEventListener("click", () => {
     hub.sign.color.copy(hub.color); hub.sign.emissive.copy(hub.color); hub.sign.emissiveIntensity = .75 * hub.cur * hb;
     hub.win.emissiveIntensity = .9 * hub.cur;
     controls.update();
+    placeNames();
     if (fx.heat > .02) {  // 폭염일 때만 후처리 (평소엔 바로 그린다)
       renderer.setRenderTarget(heatTarget); renderer.render(scene, camera);
       renderer.setRenderTarget(null); renderer.render(postScene, postCam);
