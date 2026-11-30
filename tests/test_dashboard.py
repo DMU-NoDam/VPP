@@ -1813,3 +1813,22 @@ def test_analysis_html_has_tradeoff_and_fuel_share() -> None:
     html = _an_page().page_html({"status": "none", "label": "-", "reason": "x"})
     for text in ("비용·탄소 Trade-off", "발전원별 탄소 기여"):
         assert text in html, text
+
+
+def test_vpp_scene_has_simple_name_tags() -> None:
+    # 3D 모형 위에 이름만 띄운다 (풍력·태양광·관제센터 …). 숫자·지시선 없이, 클릭은 막지 않는다
+    # (2026-11-30 사용자 요청)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert '<div id="names"></div>' in html and "function placeNames(" in html
+    assert "VPP 관제센터" in html
+    assert "#names { position: absolute; inset: 0; pointer-events: none;" in html
+    assert "placeNames();" in html  # 카메라를 돌려도 매 프레임 모형을 따라간다
+
+
+def test_vpp_scene_mix_bars_grow_smoothly() -> None:
+    # 공급 구성 막대도 숫자처럼 이전 길이에서 새 길이로 부드럽게 늘고 줄어든다
+    # (2026-11-30 사용자 요청)
+    html = _vpp_page().scene_html({"status": "no_plan"})
+    assert "function growBars(" in html and "growBars(document);" in html
+    assert 'data-w="bar-${n}"' in html and 'data-w="bar-total"' in html
+    assert "transition: width .6s" in html
