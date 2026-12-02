@@ -798,8 +798,8 @@ def test_vss_mix_rows_and_scenario_options() -> None:
     assert mix.baseline(data)["vss_pct"] == 5.0
     assert mix.find_row(data, ["LNG", "원자력"])["vss_pct"] == 8.0
     assert mix.find_row(data, []) is None
-    assert mix.scenario_options(data) == ["-2%", "평균", "+2%"]
-    assert mix.scenario_demand(data, "평균")[0] == 50_000.0
+    assert mix.scenario_options(data) == ["-2%", "예측", "+2%"]
+    assert mix.scenario_demand(data, "예측")[0] == 50_000.0
     assert mix.scenario_demand(data, "+2%")[0] == 51_000.0
 
 
@@ -828,16 +828,51 @@ def test_vss_mix_view_model_orders_combos_and_packs_supply() -> None:
     assert nuc_lng["supply"][mix.DAY]["태양광"]["on"] == 1
     assert vm["combos"][-1]["status"] == "공급 부족"
     assert vm["combos"][-1]["scen"]["+2%"]["shed_mwh"] == pytest.approx(1e5)
-    assert vm["scenarios"] == ["-2%", "평균", "+2%"]
+    assert vm["scenarios"] == ["-2%", "예측", "+2%"]
     assert vm["demand"][mix.DAY]["+2%"] == pytest.approx(51_000.0)
     # 최대 순수요 = 높은 수요 시나리오 - 밤(태양광 0)의 풍력
     assert vm["peak_net_mw"] == pytest.approx(51_000.0 - 300.0)
     # 3D 물결선: 시나리오마다 24시간 수요 곡선
     assert len(vm["hourly"]["demand"]["+2%"]) == 24
-    assert vm["hourly"]["demand"]["평균"][0] == pytest.approx(50_000.0)
+    assert vm["hourly"]["demand"]["예측"][0] == pytest.approx(50_000.0)
     assert vm["capacity_mw"] == {}  # 설비용량이 없는 옛 결과 파일
     data = dict(_mix_data(), group_capacity_mw={"원자력": 20_840.0, "태양광": 12_000.0})
     assert mix.view_model(data)["capacity_mw"]["태양광"] == pytest.approx(12_000.0)
+
+
+def test_vss_mix_reads_v4_scenarios() -> None:
+    """v4 시나리오: 이름은 u 배수, 확률이 서로 다르다. 0 에 가까운 음수도 "예측" 아래쪽."""
+    mix = _vss_mix()
+    data = _mix_data()
+    data["scenarios"] = [{"id": "U-0.03", "probability": 0.3, "demand_mw": [49_900.0] * 24},
+                         {"id": "U+1.27", "probability": 0.7, "demand_mw": [52_000.0] * 24}]
+    for r in data["rows"]:
+        r["scenarios"] = [dict(s, id=i) for s, i in zip(r["scenarios"], ("U-0.03", "U+1.27"))]
+    data["generator"], data["weather_input"] = "v4", "forecast"
+    assert mix.scenario_label("U+1.27") == "+1.27배" and mix.scenario_label("D+06") == "+6%"
+    assert mix.scenario_options(data) == ["-0.03배", "예측", "+1.27배"]
+    vm = mix.view_model(data)
+    assert vm["probability"] == {"-0.03배": 0.3, "+1.27배": 0.7}
+    assert (vm["generator"], vm["weather_input"]) == ("v4", "forecast")
+    assert set(vm["combos"][0]["scen"]) == {"-0.03배", "+1.27배"}
+
+
+def test_vss_mix_scenario_caption_follows_generator() -> None:
+    mix = _vss_mix()
+    data = _mix_data()
+    assert "확률 각 0.5" in mix.scenario_caption(data)  # 옛 v3 파일: 균등 확률
+    data["generator"], data["weather_input"] = "v4", "forecast"
+    data["scenarios"] = [{"id": "U-0.03", "probability": 0.3, "demand_mw": [1.0] * 24},
+                         {"id": "U+1.27", "probability": 0.7, "demand_mw": [1.0] * 24}]
+    text = mix.scenario_caption(data)
+    assert "90% 구간" in text and "30.0~70.0%" in text and "전날 기상 예보" in text
+
+
+def test_vss_mix_old_file_defaults() -> None:
+    """생성기·기상 키가 없는 옛 (v3) 결과 파일도 읽는다."""
+    vm = _vss_mix().view_model(_mix_data())
+    assert vm["generator"] == "v3" and vm["weather_input"] is None
+    assert vm["probability"] == {"-2%": 0.5, "+2%": 0.5}
 
 
 def test_vss_mix_comparison_and_extremes() -> None:
@@ -1789,6 +1824,17 @@ def test_two_stage_scene_has_no_fog() -> None:
     # Two-Stage 3D 에 안개를 두지 않는다 — 멀리 있는 단지가 뿌옇게 가린다 (2026-11-30 사용자 요청)
     html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
     assert "THREE.Fog" not in html and "scene.fog" not in html
+
+
+def test_two_stage_slider_label_has_fixed_width() -> None:
+    """슬라이더 옆 값("+0.31배 · 21.6%" / "예측")의 폭이 바뀌면 가운데 정렬된 조작부가 다시
+    가운데로 맞춰지며 드래그 중 슬라이더가 옆으로 밀린다 → 값 칸은 고정 폭이어야 한다."""
+    import re
+
+    html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
+    rule = re.search(r"\.rng b \{([^}]*)\}", html).group(1)
+    assert re.search(r"(?<![-\w])width:\s*\d+px", rule), rule
+    assert "tabular-nums" in rule
 
 
 def test_build_period_cost_carbon_tradeoff_and_fuel_share(settings) -> None:

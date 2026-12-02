@@ -130,7 +130,7 @@ docker-compose up --build
 | 통합 관제 | 수요·공급·예비율 게이지와 알람(7% 미만 Warning, 5% 미만 Critical), Merit Order, 최적화 결과, 탄소 추이, ESS, 위기 시나리오(실측 하루 기준) |
 | 분석 상세 | 168h 예측·성능 지표, 최적화 상세, 분석 기간별 탄소·ESS, 위기 시나리오 게이지, 배출 내역 |
 | 시간대 데이터 | KPX 실측 믹스, 출력 히트맵, 시간대 상세표·CSV |
-| Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표) |
+| Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표). 시나리오 v4·최신 계획일로 미리 계산 (`scripts/measure_vss_mix.py`) |
 
 판정 기준·알람 임계값·목업 값은 `config/dashboard.yaml`에 있다.
 

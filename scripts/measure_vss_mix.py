@@ -5,18 +5,18 @@ API 기본값 그대로 두고, 쓸 발전원 조합과 시나리오만 바꾼�
 Two-Stage 탭(services/dashboard/page_stochastic_test.py)이 그대로 읽는다.
 
 시나리오 (무작위 없음, 10개)
-    API 생성기(dispatch_api/scenarios.py, formulation.md 7절)의 v3 를 쓴다. 계획일의 forecast_api
-    Day-ahead 예측을 받아 수요만 ±2·4·6·8·10% 로 흔들고 (확률 각 0.1, 단계 수·폭은
-    config/stochastic.yaml 의 scenario_generator), 태양광·풍력은 예측 그대로 둔다.
-    services/dashboard/vss_mix.json 과 대시보드(vss_mix.py 의 "D+06" id 해석)가 v3 기준이라
-    API 기본값(v4)과 따로 v3 로 고정한다.
+    API 와 같은 생성기·기본값(dispatch_api/scenarios.py, formulation.md 7절 — 지금 v4: 예측구간 x
+    과거 오차 분포)을 쓴다. 기준 예측은 계획일의 forecast_api Day-ahead 예측이고, 예측 구간 기상은
+    config forecast.weather_input (전날 예보). 예보를 못 받아 관측으로 폴백했으면 멈춘다.
+    계획일: --date 가 없으면 VSS 타일(precompute)과 같은 최신 계획일.
 
 발전원 조합
     원자력 / 석탄(유연탄 + 무연탄) / LNG / 수력 의 공집합 뺀 15개. 첫 번째(전체)가 기준이다.
     10개 시나리오를 모든 조합에 똑같이 넣어, VSS 차이가 발전원 구성에서만 나게 한다.
 
 사용법 (레포 루트에서, collector·forecast_api 가 떠 있어야 한다):
-    python scripts/measure_vss_mix.py                     # 15 조합
+    python scripts/measure_vss_mix.py                     # 15 조합, 최신 계획일
+    python scripts/measure_vss_mix.py --date 2026-11-03   # 그 계획일
     python scripts/measure_vss_mix.py --combos 1          # 기준(전체)만, 시간 확인용
     python scripts/measure_vss_mix.py --json services/dashboard/vss_mix.json
 """
@@ -45,6 +45,7 @@ from shared.schemas import (  # noqa: E402
     Scenario,
     ScenarioProfile,
     ScenarioRequest,
+    ScenarioSetResponse,
     SolverOptions,
     UnitHour,
 )
@@ -56,7 +57,6 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "LNG": ("lng",),
     "수력": ("hydro",),
 }
-DEFAULT_DATE = date(2026, 10, 28)  # 세 target 데이터가 모두 있는 최신 계획일 (2026-11-25 기준)
 TIME_LIMIT_S = 120.0
 # API 기본(stochastic.yaml request_defaults, 0.5%)보다 훨씬 작게 둔다. 0.5% 로 풀면 평균 계획(EV)이
 # 최적이 아닌 해로 끝나 EEV·VSS 가 크게 흔들렸다 (2026-11-26 진단: 석탄+LNG+수력 EV 비용 0.3% 차이에
@@ -68,9 +68,22 @@ MIP_GAP = 1e-4
 # ── 시나리오 ─────────────────────────────────────────────────────────────────
 
 
-def demand_scenarios(base: ScenarioProfile) -> list[Scenario]:
-    """API 생성기 v3 시나리오 (수요만 ±단계로 흔든 10개, 낮은 쪽부터)."""
-    return list(scenarios.generate(ScenarioRequest(generator="v3", base=base)).scenarios)
+def scenario_set(base: ScenarioProfile) -> ScenarioSetResponse:
+    """API 생성기 기본값의 시나리오 집합 (수요만 흔든 10개, 낮은 쪽부터).
+
+    생성기가 경고(generator_note — v3 폴백, 확률표와 기상 조건 불일치)를 내면 출력한다.
+    """
+    gen = scenarios.generate(ScenarioRequest(base=base))
+    if gen.generator_note:
+        print(f"경고 (시나리오 생성기 {gen.generator}): {gen.generator_note}", flush=True)
+    return gen
+
+
+def require_weather(base: ScenarioProfile, expected: str) -> None:
+    """기준 예측의 예측 구간 기상이 config 와 다르면 (예보를 못 받아 관측으로 폴백) 멈춘다."""
+    if base.weather_input != expected:
+        raise SystemExit(f"기준 예측 기상이 {base.weather_input} 다 (config: {expected}). "
+                         "예보를 받을 수 있을 때 다시 돌린다")
 
 
 # ── 발전원 조합 ──────────────────────────────────────────────────────────────
@@ -148,8 +161,17 @@ def rank(summary: list[dict]) -> tuple[list[dict], list[dict]]:
 # ── 측정 ─────────────────────────────────────────────────────────────────────
 
 
-def base_forecast(plan_day: date) -> ScenarioProfile:
-    """계획일의 Day-ahead 기준 예측. 그 날짜가 아니면 멈춘다 (config 로 폴백하지 않는다)."""
+def base_forecast(plan_day: date | None) -> ScenarioProfile:
+    """계획일의 Day-ahead 기준 예측. None 이면 최신 계획일 (VSS 타일과 같다).
+
+    그 날짜가 아니면 멈춘다 (config 로 폴백하지 않는다).
+    """
+    if plan_day is None:
+        try:
+            return forecast_client.latest_base()
+        except forecast_client.ForecastUnavailableError as e:
+            raise SystemExit(f"최신 계획일의 기준 예측을 받지 못했다 ({e}). "
+                             "collector·forecast_api 가 떠 있는지 확인한다") from e
     now = datetime(plan_day.year, plan_day.month, plan_day.day, tzinfo=forecast_client.KST)
     base = forecast_client.latest_base(now)
     if base.start is None or base.start.date() != plan_day:
@@ -194,9 +216,12 @@ def solve_combo(combo: tuple[str, ...], all_units: list, picked: list[Scenario],
     return row
 
 
-def measure(plan_day: date, n_combos: int | None = None) -> dict:
+def measure(plan_day: date | None, n_combos: int | None = None) -> dict:
     base = base_forecast(plan_day)
-    picked = demand_scenarios(base)
+    require_weather(base, forecast_client.load_config().weather_input)
+    plan_day = base.start.date()
+    gen = scenario_set(base)
+    picked = list(gen.scenarios)
     peak_net = max(float(stochastic.net_load(s).max()) for s in picked)
     print(f"계획일 {plan_day}, 기준 예측 {base.source} (데이터 {base.issued_at} 까지)", flush=True)
     all_units = units.load_units()
@@ -209,6 +234,9 @@ def measure(plan_day: date, n_combos: int | None = None) -> dict:
 
     return {
         "plan_day": plan_day.isoformat(),
+        "generator": gen.generator,
+        "generator_note": gen.generator_note,
+        "weather_input": base.weather_input,
         "start": base.start.isoformat(),
         "base_issued_at": base.issued_at.isoformat() if base.issued_at else None,
         "groups": {g: list(f) for g, f in GROUPS.items()},
@@ -248,7 +276,8 @@ def report(result: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--date", type=date.fromisoformat, default=DEFAULT_DATE)
+    parser.add_argument("--date", type=date.fromisoformat, default=None,
+                        help="계획일 (없으면 최신 계획일)")
     parser.add_argument("--combos", type=int, default=None, help="앞에서 N 개 조합만 (1 = 기준만)")
     parser.add_argument("--json", type=Path, default=None)
     args = parser.parse_args()

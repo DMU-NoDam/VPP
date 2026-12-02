@@ -19,20 +19,44 @@ def _base(demand=100.0, solar=10.0, wind=5.0, hours=24) -> ScenarioProfile:
                            wind_mw=[wind] * hours)
 
 
-def test_demand_scenarios_are_ten_with_equal_probability() -> None:
-    scs = mix.demand_scenarios(_base())
-    assert len(scs) == 10
-    assert sum(s.probability for s in scs) == pytest.approx(1.0)
-    assert [s.scenario_id for s in scs] == [
-        "D-10", "D-08", "D-06", "D-04", "D-02", "D+02", "D+04", "D+06", "D+08", "D+10"]
+def test_scenario_set_uses_api_default_generator(capsys) -> None:
+    """구간(m_t) 있는 기준 예측이면 API 기본 생성기(v4). 경고가 없으면 아무것도 출력하지 않는다."""
+    gen = mix.scenario_set(_base().model_copy(update={"demand_margin_mw": [10.0] * 24}))
+    assert gen.generator == "v4" and gen.generator_note is None
+    assert len(gen.scenarios) == 10 and all(s.scenario_id.startswith("U") for s in gen.scenarios)
+    assert sum(s.probability for s in gen.scenarios) == pytest.approx(1.0)
+    assert "경고" not in capsys.readouterr().out
 
 
-def test_demand_scenarios_move_only_demand() -> None:
-    scs = {s.scenario_id: s for s in mix.demand_scenarios(_base())}
-    assert scs["D+06"].demand_mw[0] == pytest.approx(106.0)
-    assert scs["D-10"].demand_mw[0] == pytest.approx(90.0)
-    # 태양광·풍력은 예측 그대로 — 켜고 끄는 대상이 아니라 수요에서 빼는 공급이다
-    assert all(s.solar_mw[0] == 10.0 and s.wind_mw[0] == 5.0 for s in scs.values())
+def test_scenario_set_prints_generator_note(capsys) -> None:
+    """구간이 없어 v3 로 폴백하면 생성기 경고를 출력한다 (조용히 다른 시나리오로 계산하지 않게)."""
+    gen = mix.scenario_set(_base())
+    assert gen.generator == "v3" and gen.scenarios[0].scenario_id == "D-10"
+    out = capsys.readouterr().out
+    assert "경고" in out and gen.generator_note in out
+
+
+def test_measure_stores_generator_note(monkeypatch) -> None:
+    from dataclasses import replace
+
+    start = datetime(2026, 11, 4, tzinfo=mix.forecast_client.KST)
+    base = _base().model_copy(update={"weather_input": "forecast", "start": start})
+    monkeypatch.setattr(mix, "base_forecast", lambda plan_day: base)
+    cfg = replace(mix.forecast_client.load_config(), weather_input="forecast")
+    monkeypatch.setattr(mix.forecast_client, "load_config", lambda: cfg)
+    monkeypatch.setattr(mix.units, "load_units", lambda: [])
+    result = mix.measure(None, n_combos=0)
+    assert result["generator"] == "v3" and "m_t" in result["generator_note"]
+    assert result["plan_day"] == "2026-11-04"
+
+
+def test_latest_plan_day_unavailable_stops_with_message(monkeypatch) -> None:
+    def down(now=None):
+        raise mix.forecast_client.ForecastUnavailableError("forecast_api 호출 실패: 연결 거부")
+
+    monkeypatch.setattr(mix.forecast_client, "latest_base", down)
+    with pytest.raises(SystemExit, match="forecast_api"):
+        mix.base_forecast(None)
 
 
 def test_combos_are_15_and_full_first() -> None:
@@ -102,3 +126,10 @@ def test_mip_gap_is_tight_enough_for_ev_plan() -> None:
     # 허용오차 0.5% 로 풀면 평균 계획(EV)이 최적이 아니어서 EEV·VSS 가 크게 흔들렸다
     # (석탄+LNG+수력: 0.5% → VSS 8.28%, 0.001% → 19.43%). 조합 비교는 거의 최적 해로 한다
     assert mix.MIP_GAP <= 1e-4
+
+
+def test_require_weather_stops_on_fallback() -> None:
+    """예보를 못 받아 관측 기상으로 폴백한 기준 예측이면 멈춘다."""
+    mix.require_weather(_base().model_copy(update={"weather_input": "forecast"}), "forecast")
+    with pytest.raises(SystemExit):
+        mix.require_weather(_base().model_copy(update={"weather_input": "observed"}), "forecast")
