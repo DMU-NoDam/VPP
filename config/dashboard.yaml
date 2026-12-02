@@ -30,7 +30,7 @@ api:
   timeout: {value: 12.0, unit: s, source: "[가정] forecast·MILP 호출. MILP 10초 기준(L281) + 여유"}
   timeout_short: {value: 5.0, unit: s, source: "[가정] collector 조회·미리 계산 결과 조회 (바로 응답)"}
   timeout_health: {value: 2.0, unit: s, source: "[가정] /health. 꺼진 서비스 때문에 화면이 오래 멈추지 않게"}
-  timeout_scenarios: {value: 30, unit: s, source: "[가정] POST /scenarios (표본 생성·축약)"}
+  timeout_scenarios: {value: 30, unit: s, source: "[가정] POST /scenarios (forecast_api 기준 예측 조회 포함)"}
   timeout_period:
     value: 90
     unit: s
@@ -67,13 +67,9 @@ crisis_scenarios:
 
 page_defaults:
   scenarios:
-    n_scenarios: {value: 10, unit: count, source: stochastic.yaml scenario_generator.n_scenarios 와 같게}
-    n_samples: {value: 300, unit: count, source: stochastic.yaml scenario_generator.n_samples 와 같게}
-    seed: {value: 42, unit: "-", source: stochastic.yaml scenario_generator.seed 와 같게}
-    sigma_scale: {value: 1.0, unit: "-", source: stochastic.yaml scenario_generator.sigma_scale 와 같게}
-    demand_ar: {value: 0.9, unit: "-", source: stochastic.yaml scenario_generator.demand_ar 와 같게}
+    demand_steps: {value: 5, unit: count, source: stochastic.yaml scenario_generator.demand_steps 와 같게}
+    demand_step_pct: {value: 2.0, unit: "%", source: stochastic.yaml scenario_generator.demand_step_pct 와 같게}
   stochastic_test:
-    seed: {value: 42, unit: "-", source: stochastic.yaml scenario_generator.seed 와 같게}
     n_scenarios: {value: 10, unit: count, source: 과제 원문 L87 "시나리오 최소 10개"}
     time_limit_s:
       value: null

@@ -23,7 +23,7 @@ from pathlib import Path
 from forecast_client import KST, resolve_base
 
 import stochastic
-from scenarios import generate
+from scenarios import generate, levels
 from shared.schemas import ScenarioRequest, SolverOptions, StochasticLatest, StochasticResponse
 from units import cfg_value, load_units, read_stochastic_yaml
 
@@ -44,8 +44,6 @@ class PrecomputeConfig:
     """config/stochastic.yaml 의 precompute 블록."""
 
     enabled: bool
-    seed: int
-    n_scenarios: int
     reserve_ratio: float
     reserve_mw: float
     shed_penalty_won_per_mwh: float
@@ -62,8 +60,6 @@ def load_config(path: Path | None = None) -> PrecomputeConfig:
     time_limit = cfg_value(raw["time_limit"], "s")
     return PrecomputeConfig(
         enabled=enabled,
-        seed=int(cfg_value(raw["seed"], "-")),
-        n_scenarios=int(cfg_value(raw["n_scenarios"], "count")),
         reserve_ratio=float(cfg_value(raw["reserve_ratio"], "ratio")),
         reserve_mw=float(cfg_value(raw["reserve_mw"], "MW")),
         shed_penalty_won_per_mwh=float(cfg_value(raw["shed_penalty"], "KRW/MWh")),
@@ -107,8 +103,8 @@ class LatestStore:
         with self._lock:
             c = self.cfg
             return StochasticLatest(
-                state=self._state, computed_at=self._computed_at, seed=c.seed,
-                n_scenarios=c.n_scenarios, reserve_ratio=c.reserve_ratio,
+                state=self._state, computed_at=self._computed_at,
+                n_scenarios=len(levels(ScenarioRequest())), reserve_ratio=c.reserve_ratio,
                 reserve_mw=c.reserve_mw,
                 shed_penalty_won_per_mwh=c.shed_penalty_won_per_mwh,
                 time_limit_s=c.time_limit_s, mip_gap=c.mip_gap,
@@ -132,9 +128,7 @@ def compute_once(
             return
         store.set_running()
         start = base.start or today_start(now)
-        scenarios = generate(
-            ScenarioRequest(n_scenarios=cfg.n_scenarios, seed=cfg.seed, base=base)
-        ).scenarios
+        scenarios = generate(ScenarioRequest(base=base)).scenarios
         result = stochastic.run(
             load_units(), scenarios, stochastic.load_params(), start=start,
             reserve_ratio=cfg.reserve_ratio, reserve_mw=cfg.reserve_mw,

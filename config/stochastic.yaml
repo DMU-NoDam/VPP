@@ -57,7 +57,7 @@ vss_target:
   source: 과제 원문 성능 기준표 "Stochastic VSS ≥ 3%"
 
 # ── POST /dispatch/stochastic 요청 기본값 (main.py) ───────────────────────────
-# 요청에서 값을 비우면(null) 아래 값을 쓴다. seed·시나리오 수는 scenario_generator 의 값을 쓴다.
+# 요청에서 값을 비우면(null) 아래 값을 쓴다. 시나리오 단계 수·폭은 scenario_generator 의 값을 쓴다.
 
 request_defaults:
   reserve_ratio:
@@ -100,18 +100,10 @@ request_defaults:
 # 그래서 서버가 켜질 때와 refresh_interval 마다 백그라운드로 한 번 풀어 두고
 # GET /api/v1/dispatch/stochastic/latest 로 마지막 결과를 내준다.
 # forecast_api 가 응답하지 않아 base_profile 로 계산한 결과면 retry_interval 마다 다시 시도한다.
-# 조건은 formulation.md 8.2 측정표의 seed 1 과 같다 (당일 기동 없음, 예비력 700MW, K 3,093원/kWh).
+# 당일 기동 없음, 예비력 700MW, K 3,093원/kWh. 시나리오는 scenario_generator 기본값 (수요 ±2~10%, 10개).
 
 precompute:
   enabled: true
-  seed:
-    value: 1
-    unit: "-"
-    source: formulation.md 8.2 측정표의 seed 1 과 같은 조건
-  n_scenarios:
-    value: 10
-    unit: count
-    source: 과제 원문 "시나리오 최소 10개"
   reserve_ratio:
     value: 0.0
     unit: ratio
@@ -145,93 +137,36 @@ precompute:
       걸려 폴백한 적이 있다 (2026-11-12, 그때 VSS 2.21%)
 
 # ── 시나리오 생성기 (scenarios.py, POST /scenarios) ───────────────────────────
-# forecast_api 의 예측과 90% 예측구간에서 출발한다 (formulation.md 7절).
-#   σ_t = (구간 반폭 m_t / z) x sigma_scale,  z = 정규분포 양측 pi_confidence 분위 (90% → 1.645)
-#   표본 = 예측 + σ_t x (단위분산 AR(1)),  축약 = fast forward selection
-# 기준 예측에 구간이 없으면 (base_profile 폴백) fallback_sigma (%) x 예측값을 σ 로 쓴다.
+# forecast_api 의 Day-ahead 예측에서 출발해 수요만 정해진 폭으로 흔든다 (formulation.md 7절).
+#   수요 x (1 ± demand_step_pct x k / 100),  k = 1..demand_steps  → 시나리오 2 x demand_steps 개
+#   태양광·풍력은 예측 그대로, 확률은 모두 같다. 무작위 표본·축약은 없다.
 
 scenario_generator:
   # POST /scenarios, /dispatch/stochastic 요청에서 값을 비우면 쓰는 값
-  n_scenarios:
-    value: 10
+  demand_steps:
+    value: 5
     unit: count
-    source: 과제 원문 "시나리오 최소 10개"
-  n_samples:
-    value: 300
-    unit: count
-    source: "[가정] 축약 전 표본 수. 거리 행렬이 n² 이라 2000 이하로 제한"
-  seed:
-    value: 42
-    unit: "-"
-    source: "[가정] 재현용 고정 seed (미리 계산의 seed 1 과 다르다)"
-  sigma_scale:
-    value: 1.0
-    unit: "-"
-    source: "[가정] σ 배율. 1 = forecast_api 90% 구간 그대로. 민감도 분석용"
-  demand_ar:
-    value: 0.9
-    unit: "-"
     source: >-
-      [미정] 수요 오차의 시간 상관 AR(1) 계수 (이전 생성기 값 승계). forecast_api 응답에는 시점 간
-      상관이 없다. B 의 백테스트 잔차 시계열로 추정해 교체한다
-  solar_ar:
-    value: 0.7
-    unit: "-"
-    source: "[미정] 태양광 오차의 시간 상관 AR(1) 계수 (이전 생성기 solar_hourly_ar 승계). 교체 방법은 demand_ar 와 같다"
-  wind_ar:
-    value: 0.85
-    unit: "-"
-    source: "[미정] 풍력 오차의 시간 상관 AR(1) 계수 (이전 생성기 값 승계). 교체 방법은 demand_ar 와 같다"
+      [가정] D 설계 (2026-11-25). 위·아래로 5단계씩 → 시나리오 10개 (과제 원문 "시나리오 최소 10개")
+  demand_step_pct:
+    value: 2.0
+    unit: "%"
+    source: "[가정] D 설계 (2026-11-25). 단계당 수요 변화폭. 5단계면 ±2·4·6·8·10%"
   solar_capacity:
     value: 12000.0
     unit: MW
-    source: 과제 원문 L222 "발전원별 파라미터 참조 (EPSIS 통계 기반 예시)" 태양광 용량. 시나리오 출력 상한(클립)
+    source: >-
+      과제 원문 L222 "발전원별 파라미터 참조 (EPSIS 통계 기반 예시)" 태양광 용량.
+      시나리오 생성에는 쓰지 않는다 (scripts/measure_vss_mix.py 의 발전원 용량 표시용)
   wind_capacity:
     value: 8000.0
     unit: MW
     source: >-
-      [미정] 풍력 출력 상한(클립). base_profile.wind_mw 가 KPX renewable(풍력+기타 재생, 실측 최대 5.1GW)
-      이라 그에 맞춘 값이다. forecast_api 의 wind 는 풍력 단독(설비 약 2.8GW)이라 이 상한에 닿지 않는다.
+      [미정] 풍력 용량. 시나리오 생성에는 쓰지 않는다 (scripts/measure_vss_mix.py 의 발전원 용량 표시용).
+      base_profile.wind_mw 가 KPX renewable(풍력+기타 재생, 실측 최대 5.1GW) 이라 그에 맞춘 값이다.
       EPSIS 설비용량으로 교체 필요 (A 에게 자료 요청)
 
-  # σ 환산
-  pi_confidence:
-    value: 0.90
-    unit: ratio
-    source: >-
-      forecast_api 예측구간의 신뢰수준 (services/forecast_api/models/saved/*_pi.json "confidence": 0.9, B).
-      conformal 구간 반폭 = |오차| 의 90% 분위라, 오차가 평균 0 정규분포면 반폭 = 1.645σ
-  fallback_sigma:
-    value:
-      demand: 2.5
-      solar: 10.0
-      wind: 25.0
-    unit: "%"
-    source: >-
-      [미정] 기준 예측에 구간이 없을 때(base_profile 폴백)만 쓰는 σ (예측값 대비).
-      이전 생성기의 수요 σ·태양광 흐림·풍력 σ 값을 그대로 옮겼다
-
-  # 축약 (fast forward selection)
-  band_percentiles:
-    value: [5, 50, 95]
-    unit: percentile
-    source: "[가정] 응답 밴드(p5/p50/p95)"
-
-  # 사후 라벨 기준 (기준 예측 대비 일간 에너지 편차)
-  label_demand:
-    value: 1.5
-    unit: "%"
-    source: "[가정] |수요 편차| 이상이면 고수요/저수요"
-  label_solar:
-    value: 15
-    unit: "%"
-    source: "[가정] 태양광 편차가 -이 값 이하면 흐림, +이 값 이상이면 맑음 (오차가 대칭이라 대칭 기준)"
-  label_wind:
-    value: 20
-    unit: "%"
-    source: "[가정] |풍력 편차| 이상이면 강풍/약풍"
-
-  # 생성 결과 검사 (formulation.md 7.6)
+  # 생성 결과 검사 (formulation.md 7.4)
   check_min_scenarios:
     value: 10
     unit: count
@@ -243,29 +178,7 @@ scenario_generator:
   check_demand_bias:
     value: 1.0
     unit: "%"
-    source: "[가정] 표본 평균 수요 vs 기준 예측 허용 편향"
-  check_pi_coverage_tol:
-    value: 3.0
-    unit: "%p"
-    source: >-
-      [가정] 표본 수요가 forecast_api 90% 구간 안에 드는 비율의 허용 오차.
-      목표 비율은 sigma_scale 에 맞춰 2Φ(z/scale) - 1 (scale 1 이면 90%).
-      시간 상관(AR 0.9) 때문에 표본 300개의 적중률도 1%p 안팎 흔들린다 — 2%p 로는 seed 60개 중 2개가
-      실패했다 (2026-11-03 측정)
-  check_net_energy_keep:
-    value: 1.0
-    unit: "%"
-    source: "[가정] 축약 전후 일간 순부하 기대값 허용 차이"
-  check_tail_upper:
-    value: 90
-    unit: percentile
-    source: >-
-      [가정] 상방 꼬리 보존: 최대 피크 ≥ 표본 피크의 이 분위. forward selection 은 꼬리를 일부러
-      남기지 않으므로 실패할 수 있다 — 결과를 그대로 보고한다
-  check_tail_lower:
-    value: 10
-    unit: percentile
-    source: "[가정] 하방 꼬리 보존: 최저 순부하 ≤ 표본 최저의 이 분위. check_tail_upper 와 같은 주의"
+    source: "[가정] 확률 가중 평균 수요 vs 기준 예측 허용 편향 (위·아래 대칭이라 정상이면 0)"
 
   # 폴백 기준 예측. 요청의 base 가 null 이고 forecast_api 도 실패하면 쓴다 (아래 forecast 블록).
   base_profile:

@@ -5,9 +5,9 @@ API 기본값 그대로 두고, 쓸 발전원 조합과 시나리오만 바꾼�
 Two-Stage 탭(services/dashboard/page_stochastic_test.py)이 그대로 읽는다.
 
 시나리오 (무작위 없음, 10개)
-    계획일의 forecast_api Day-ahead 예측을 받아 수요만 x (1 ± 0.02k), k = 1..5 로 흔든다
-    (+2·4·6·8·10%, −2·4·6·8·10%, 확률 각 0.1). 태양광·풍력은 날씨로 예측한 값 그대로 —
-    켜고 끄는 대상이 아니라 수요에서 빼는 공급이다. 재생 예측이 빗나가는 경우는 다루지 않는다.
+    API 와 같은 생성기(dispatch_api/scenarios.py, formulation.md 7절)를 쓴다. 계획일의 forecast_api
+    Day-ahead 예측을 받아 수요만 ±2·4·6·8·10% 로 흔들고 (확률 각 0.1, 단계 수·폭은
+    config/stochastic.yaml 의 scenario_generator), 태양광·풍력은 예측 그대로 둔다.
 
 발전원 조합
     원자력 / 석탄(유연탄 + 무연탄) / LNG / 수력 의 공집합 뺀 15개. 첫 번째(전체)가 기준이다.
@@ -30,8 +30,6 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-import numpy as np
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "services" / "dispatch_api"))
 sys.path.insert(0, str(REPO_ROOT))
@@ -41,7 +39,13 @@ import forecast_client  # noqa: E402
 import scenarios  # noqa: E402
 import stochastic  # noqa: E402
 import units  # noqa: E402
-from shared.schemas import Scenario, ScenarioProfile, SolverOptions, UnitHour  # noqa: E402
+from shared.schemas import (  # noqa: E402
+    Scenario,
+    ScenarioProfile,
+    ScenarioRequest,
+    SolverOptions,
+    UnitHour,
+)
 
 # 그룹 이름 → generators.yaml 의 fuel. 무연탄은 400MW 라 따로 두면 조합만 늘어 석탄에 묶는다
 GROUPS: dict[str, tuple[str, ...]] = {
@@ -50,8 +54,6 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "LNG": ("lng",),
     "수력": ("hydro",),
 }
-STEPS = (1, 2, 3, 4, 5)   # 단계 k
-STEP_PCT = 2.0            # 단계당 % (k=5 → ±10%)
 DEFAULT_DATE = date(2026, 10, 28)  # 세 target 데이터가 모두 있는 최신 계획일 (2026-11-25 기준)
 TIME_LIMIT_S = 120.0
 # API 기본(stochastic.yaml request_defaults, 0.5%)보다 훨씬 작게 둔다. 0.5% 로 풀면 평균 계획(EV)이
@@ -65,19 +67,8 @@ MIP_GAP = 1e-4
 
 
 def demand_scenarios(base: ScenarioProfile) -> list[Scenario]:
-    """수요만 ±2k% 로 흔든 10개 (낮은 쪽부터). 태양광·풍력은 예측 그대로, 확률 각 0.1."""
-    demand = np.array(base.demand_mw, dtype=float)
-    levels = [-k for k in reversed(STEPS)] + list(STEPS)
-    return [
-        Scenario(
-            scenario_id=f"D{k * STEP_PCT:+03.0f}",
-            probability=1 / len(levels),
-            demand_mw=list(demand * (1 + k * STEP_PCT / 100)),
-            solar_mw=list(base.solar_mw),
-            wind_mw=list(base.wind_mw),
-        )
-        for k in levels
-    ]
+    """API 생성기의 기본 시나리오 (수요만 흔든 10개, 낮은 쪽부터)."""
+    return list(scenarios.generate(ScenarioRequest(base=base)).scenarios)
 
 
 # ── 발전원 조합 ──────────────────────────────────────────────────────────────
@@ -103,7 +94,7 @@ def group_capacity(all_units: list, renewable_caps: dict[str, float]) -> dict[st
 
 def renewable_caps() -> dict[str, float]:
     """태양광·풍력 설비용량 (stochastic.yaml scenario_generator)."""
-    return {"태양광": scenarios.CFG["solar_capacity_mw"], "풍력": scenarios.CFG["wind_capacity_mw"]}
+    return {"태양광": scenarios.CFG["solar_capacity"], "풍력": scenarios.CFG["wind_capacity"]}
 
 
 def is_short(capacity_mw: float, peak_net_mw: float) -> bool:
