@@ -115,8 +115,9 @@ def _commit(
         committed[g.id] = False
         capacity -= p_max_eff[g.id]
 
-    # Pmin 과잉발전 해제: 투입된 유닛의 최소출력 합이 수요를 넘으면 수급 균형을
-    # 맞출 수 없다. 비싼 유닛부터 더 뺀다 (예비율보다 균형이 우선이다).
+    # Pmin 과잉발전 해제: 투입된 유닛의 최소출력 합이 수요를 넘으면 비싼 유닛부터 뺀다.
+    # [팀 설정 2026-12-02] 수급 균형이 공급 >= 수요 라서 과잉발전은 허용된다. MILP 와
+    # 같은 조건이 되도록 예비율을 깨면서까지 빼지 않는다 (남는 양은 surplus 로 남는다).
     def min_output() -> float:
         return sum(g.p_min_mw for g in order if committed[g.id])
 
@@ -127,7 +128,10 @@ def _commit(
             continue
         if _blocked_by_ramp_down(g, state[g.id], p_max_eff[g.id]):
             continue
+        if capacity - p_max_eff[g.id] < required_capacity:
+            continue
         committed[g.id] = False
+        capacity -= p_max_eff[g.id]
 
     return committed
 

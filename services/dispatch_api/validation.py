@@ -47,9 +47,9 @@ def check_power_balance(
 ) -> list[Violation]:
     """수급 균형: Σ p + ESS 순출력 + 부하차단 - 과잉발전 = 순수요.
 
-    ESS 순출력은 방전(+)과 충전(-)의 합이다. 과잉발전은 baseline 이 램프 한계
-    때문에 못 내린 양이다 (MILP 는 항상 0). 균형식에서 빼 주고, 양 자체는 아래
-    `report` 가 따로 드러낸다.
+    ESS 순출력은 방전(+)과 충전(-)의 합이다. 과잉발전은 수요를 넘긴 공급이다
+    (수급 균형이 공급 >= 수요 라서 baseline · MILP 모두 생길 수 있다). 균형식에서
+    빼 주고, 양 자체는 아래 `report` 가 따로 드러낸다.
     """
     out = []
     for t in range(result.horizon_h):

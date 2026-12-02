@@ -251,9 +251,12 @@ def build_model(
 
     # ── 제약 1: 수급 균형 ───────────────────────────────────────────────────
     # ESS 방전은 공급, 충전은 부하다.
+    # [팀 설정 2026-12-02] 공급 >= 수요. 최소출력 합이 수요를 넘는 시간에 발전기를
+    # 끄는 대신 조금 넘치게 돌리는 것을 허용한다 (넘친 양은 surplus_mw 로 남긴다).
+    # 넘친 전력도 연료비가 드므로 비용 최소화에서 필요할 때만 생긴다.
     for t in hours:
         problem += (
-            pulp.lpSum(p[g.id][t] for g in gens) + shed[t] + ess_net(t) == demand[t],
+            pulp.lpSum(p[g.id][t] for g in gens) + shed[t] + ess_net(t) >= demand[t],
             f"balance_{t}",
         )
 
@@ -506,9 +509,20 @@ def solve(
         notes.append("탄소 상한 또는 기존 운전 제약의 충돌 가능; 상한 없는 동일 입력과 비교 필요")
     objective = model.problem.objective.value() if solved else None
 
+    # 수요를 넘긴 공급 = 과잉발전 (baseline 과 같은 방식으로 기록, 균형 검증에서 뺀다)
+    ess_net_mw: list[float] = [
+        (ess_schedule.discharge_mw[t] - ess_schedule.charge_mw[t]) if ess_schedule else 0.0
+        for t in range(inp.horizon_h)
+    ]
+    surplus_mw: list[float] = [
+        max(0.0, sum(p_mw[g.id][t] for g in inp.generators) + shed_mw[t] + ess_net_mw[t]
+            - inp.net_demand_mw[t])
+        for t in range(inp.horizon_h)
+    ]
     result = assemble(
         "milp", status, inp, on, p_mw, model.p_max_eff, shed_mw,
         shed_penalty_krw_per_mwh=shed_penalty_krw_per_mwh,
+        surplus_mw=surplus_mw,
         hydro_factor=model.hydro_factor,
         ess=ess_schedule,
         size=size,
