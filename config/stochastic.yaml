@@ -137,12 +137,41 @@ precompute:
       걸려 폴백한 적이 있다 (2026-11-12, 그때 VSS 2.21%)
 
 # ── 시나리오 생성기 (scenarios.py, POST /scenarios) ───────────────────────────
-# forecast_api 의 Day-ahead 예측에서 출발해 수요만 정해진 폭으로 흔든다 (formulation.md 7절).
-#   수요 x (1 ± demand_step_pct x k / 100),  k = 1..demand_steps  → 시나리오 2 x demand_steps 개
-#   태양광·풍력은 예측 그대로, 확률은 모두 같다. 무작위 표본·축약은 없다.
+# forecast_api 의 Day-ahead 예측에서 출발해 수요만 흔든다. 태양광·풍력은 예측 그대로 (formulation.md 7절).
+#   v4: 수요 = 예측 + u_s x m_t (m_t = forecast_api 90% 구간 반폭). u_s 와 확률은 과거 계획일의
+#       u_day = mean_t (실제 - 예측) / m_t 를 v4_bin_edges 로 나눈 칸의 평균·비율 (v4_table 파일).
+#       기준 예측에 m_t 가 없으면 (base_profile 폴백) v3 로 폴백한다.
+#   v3: 수요 x (1 ± demand_step_pct x k / 100), k = 1..demand_steps, 확률 균등 (이전 방식).
 
 scenario_generator:
   # POST /scenarios, /dispatch/stochastic 요청에서 값을 비우면 쓰는 값
+  generator:
+    value: v4
+    unit: "-"
+    source: "v4 (예측구간 x 과거 오차 분포) / v3 (수요 ±단계, 균등 확률). formulation.md 7절"
+
+  # v4 (scripts/build_scenario_v4.py 가 v4_table 을 만든다. 생성기는 읽기만 한다)
+  v4_table:
+    value: scenario_v4.json
+    unit: "-"
+    source: "config/ 안의 파일 이름. build_scenario_v4.py 의 결과"
+  v4_period:
+    value: {start: "2026-10-26", end: "2026-12-01"}
+    unit: date
+    source: >-
+      [근거] u_day 를 구하는 과거 계획일 (양 끝 포함). 시작 = forecast_api 서빙 모델(LSTM)의 test 구간 시작
+      (demand_lstm_eval.json test_period, 이전 날은 학습에 쓰여 오차가 작게 잡힌다).
+      끝 = 실측 수요가 24시간 다 있는 마지막 날 (2026-12-02 측정)
+  v4_bin_edges:
+    value: [-0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    unit: "m_t 배"
+    source: >-
+      [가정] u_day 칸의 안쪽 경계 (양 끝은 -∞, +∞ → 10칸). 0.2 간격. 2026-12-02 37일 분포
+      (-0.775 ~ +1.160) 를 본 뒤 빈 칸이 없게 정했다 (D 결정). 처음 제안한 -0.9 ~ 0.9 경계는
+      u < -0.9 칸이 비어 시나리오가 9개였다. VSS 결과를 보고 고른 값이 아니다.
+      칸은 [아래, 위) — 경계값은 위 칸에 든다
+
+  # v3
   demand_steps:
     value: 5
     unit: count
@@ -231,6 +260,67 @@ forecast:
     value: 30
     unit: s
     source: "[가정] forecast_api 응답 대기 (2026-11-02 로컬 측정 0.4~1.8초). 넘으면 base_profile 로 폴백"
+
+  # 예측 구간 기상 (수요 Day-ahead). forecast_api 는 기본으로 예측 시각의 "관측" 기상을 예보 대용으로
+  # 쓴다 — 계획일 날씨를 미리 아는 셈이라 오차가 작게 잡힌다. forecast 면 전날 예보를 받아
+  # 요청의 weather_override 로 넘긴다 (weather_forecast.py). 예보를 못 받으면 관측으로 폴백하고
+  # 기준 예측의 weather_input 에 적는다.
+  weather_input:
+    value: forecast
+    unit: "-"
+    source: "forecast (전날 기상 예보) / observed (관측값을 예보 대용, 이전 방식). D 결정 2026-12-02"
+  weather_forecast_url:
+    value: https://previous-runs-api.open-meteo.com/v1/forecast
+    unit: "-"
+    source: Open-Meteo Previous Runs API (무료, 키 없음). 과거 모델 실행의 예보를 리드 1~7일로 보관
+  weather_forecast_lead:
+    value: 2
+    unit: day
+    source: >-
+      [근거] Open-Meteo 문서: _previous_day2 = 그 시각 48시간 전에 예측한 값. 계획일 0~23시 예보가 모두
+      전날 11시(결정 시각) 이전에 나온 것이라 미래 정보를 쓰지 않는다. 실제 리드(13~36시간)보다
+      오래된 예보라 오차가 조금 크게 잡힌다 (D 결정 2026-12-02, 24시간 전 예보는 12~23시가 결정 시각 뒤)
+  weather_forecast_timeout:
+    value: 30
+    unit: s
+    source: "[가정] Open-Meteo·collector 응답 대기"
+  weather_stations:
+    value:
+      108: [37.566, 126.9784]
+      165: [34.8128, 126.3918]
+      156: [35.1547, 126.9156]
+      146: [35.8248, 127.148]
+      129: [36.7817, 126.4522]
+      136: [36.568, 128.7297]
+      143: [35.871, 128.6012]
+      100: [37.6876, 128.7606]
+      277: [36.4137, 129.37]
+      252: [35.2781, 126.5118]
+    unit: deg
+    source: >-
+      [근거] Open-Meteo Geocoding API (GeoNames) 의 지명 좌표 [위도, 경도], 2026-12-02 조회.
+      108 Seoul(1835848), 165 Mokpo(1841066), 156 Gwangju(1841811), 146 Jeonju(1845457),
+      129 Seosan City(1835895), 136 Andong(1846986), 143 Daegu(1835329), 100 Daegwallyeong(1835322),
+      277 Yeongdeok(1832578), 252 Yeonggwang(1832501). 기상청 관측소 좌표가 아니라 그 지명의 좌표다
+      ([가정] 예보 격자가 약 10km 라 차이가 작다). 기상청 지점정보 API(stn_inf)는 활용 신청이 안 돼 403
+  temperature_stations:
+    value: [108, 165, 156, 146, 129, 136, 143, 100, 216, 277, 185, 188, 252]
+    unit: "-"
+    source: >-
+      forecast_api 수요 기온 = 이 13개 지점 평균 (collector kma_weather.STATION_IDS, forecast_api
+      data_client.get_weather). 216 태백·185 고산·188 성산은 좌표가 없어 (지명 검색 실패, D 결정
+      "좌표 없이 진행") 예보 기온 = weather_stations 평균 + temperature_offset 보정
+  irradiance_stations:
+    value: [108, 165, 156, 146, 129, 136, 143]
+    unit: "-"
+    source: forecast_api 수요 일사량 = 이 태양광 7개 지점 평균 (data_client.SOLAR_STATIONS). 모두 좌표 있음
+  temperature_offset_days:
+    value: 28
+    unit: day
+    source: >-
+      [가정] 보정값 = 결정 시각 이전 이 기간 관측의 (13지점 평균 - 좌표 있는 지점 평균) 기온, 시간대별 평균.
+      관측만 써서 미래 정보가 없다. 28일 = forecast_api PI calib 기간과 같은 길이.
+      2025-12 ~ 2026-12 관측에서 차이는 평균 +0.19℃, 시간대별 -0.1 ~ +0.6℃ (2026-12-02 측정)
 
 # ── 연료비 조회 (units.py) ───────────────────────────────────────────────────
 # collector REST 로 받고, 실패하면 data/csv/fuel_cost.csv 스냅샷으로 폴백한다.

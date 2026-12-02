@@ -13,6 +13,10 @@ Day-ahead 조건 (config/stochastic.yaml 의 forecast 블록):
 들어온다). 그래서 먼저 지금 시각으로 한 번 불러 target 마다의 데이터 끝 시각을 알아내고
 (= 첫 예측 시각 - 1h), 세 target 모두 데이터가 있는 가장 최근 결정 시각으로 다시 부른다.
 
+예측 구간 기상 (config 의 forecast.weather_input): forecast 면 전날 기상 예보를 요청의
+weather_override 로 넘긴다 (weather_forecast.py). 예보를 못 받으면 관측(forecast_api 기본, 계획일
+날씨를 미리 아는 셈)으로 폴백하고 기준 예측의 weather_input 에 적는다.
+
 end_date 에 시각("YYYY-MM-DD HH:MM:SS")을 넣는 것은 forecast_api 스키마 설명(YYYY-MM-DD)에 없는
 사용법이다. 2026-11-03 로컬에서 동작을 확인했고, B 와 계약으로 맞춰야 한다.
 """
@@ -27,6 +31,9 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import weather_forecast
+from weather_forecast import WeatherForecastError
 
 from scenarios import DEFAULT_BASE
 from shared.constants import API_PREFIX
@@ -55,6 +62,7 @@ class ForecastConfig:
     horizon_h: int
     lead_h: int
     timeout_s: float
+    weather_input: str  # "forecast" (전날 예보) / "observed" (forecast_api 기본, 관측값)
 
     @property
     def steps(self) -> int:
@@ -69,6 +77,7 @@ def load_config(path: Path | None = None) -> ForecastConfig:
         horizon_h=int(cfg_value(raw["horizon"], "h")),
         lead_h=int(cfg_value(raw["lead"], "h")),
         timeout_s=float(cfg_value(raw["timeout"], "s")),
+        weather_input=str(cfg_value(raw["weather_input"], "-")),
     )
 
 
@@ -97,22 +106,40 @@ def _to_kst(text: str) -> datetime:
     return ts.replace(tzinfo=KST) if ts.tzinfo is None else ts.astimezone(KST)
 
 
-def fetch(end: datetime, cfg: ForecastConfig) -> dict[str, TargetForecast]:
-    """end 시각까지의 데이터로 세 target 을 cfg.steps 시간 예측한다."""
+def fetch(
+    end: datetime, cfg: ForecastConfig, targets: tuple[str, ...] = TARGETS,
+    weather: str = "observed",
+) -> dict[str, TargetForecast]:
+    """end 시각까지의 데이터로 targets 를 cfg.steps 시간 예측한다 (기본 세 target 모두).
+
+    weather 가 "forecast" 면 수요 예측 구간 기상으로 전날 예보를 넘긴다 (못 받으면
+    WeatherForecastError). "observed" 면 forecast_api 기본 (관측값을 예보 대용).
+    """
     end = end.astimezone(KST)
     payload = {
         "start_date": (end - timedelta(days=cfg.history_days)).date().isoformat(),
         "end_date": end.strftime("%Y-%m-%d %H:%M:%S"),
-        "target": "all",
+        "target": "all" if set(targets) == set(TARGETS) else targets[0],
         "horizon_hours": cfg.steps,
     }
+    if len(targets) != 1 and set(targets) != set(TARGETS):
+        raise ValueError(f"target 은 하나 또는 세 개 모두여야 한다: {targets}")
+    if weather == "forecast" and "demand" in targets:
+        times = [end + h * HOUR for h in range(1, cfg.steps + 1)]
+        payload["weather_override"] = weather_forecast.weather_override(times, end)
+    elif weather not in ("forecast", "observed"):
+        raise ValueError(f"weather 는 forecast / observed: {weather}")
     try:
         body = _post(payload, cfg.timeout_s)
     except (OSError, ValueError) as e:  # 연결 실패·타임아웃·HTTP 오류·JSON 아님
         raise ForecastUnavailableError(f"forecast_api 호출 실패: {e}") from e
+    if "weather_override" in payload:
+        used = body.get("forecasts", {}).get("demand", {}).get("weather_input")
+        if used != "forecast":  # 옛 forecast_api 는 모르는 필드를 조용히 버린다
+            raise WeatherForecastError(f"forecast_api 가 예보 기상을 쓰지 않았다 ({used})")
     out = {}
     try:
-        for target in TARGETS:
+        for target in targets:
             points = body["forecasts"][target]["points"]
             if len(points) < cfg.steps:
                 raise ForecastUnavailableError(f"{target} 예측이 {len(points)}시간뿐이다")
@@ -148,7 +175,13 @@ def latest_base(now: datetime | None = None, cfg: ForecastConfig | None = None) 
     logger.info("Day-ahead 기준 예측: 데이터 %s 까지 → 계획일 %s (lead %dh)",
                 issued, start.date(), cfg.lead_h)
 
-    series = fetch(issued, cfg)
+    weather = cfg.weather_input
+    try:
+        series = fetch(issued, cfg, weather=weather)
+    except WeatherForecastError as e:
+        logger.warning("기상 예보를 받지 못해 관측 기상으로 예측한다: %s", e)
+        weather = "observed"
+        series = fetch(issued, cfg, weather=weather)
     first = cfg.lead_h - 1  # issued + 1h 가 0번째 → issued + lead 가 (lead - 1)번째
     window = slice(first, first + cfg.horizon_h)
     expected = [start + h * HOUR for h in range(cfg.horizon_h)]
@@ -174,6 +207,7 @@ def latest_base(now: datetime | None = None, cfg: ForecastConfig | None = None) 
         start=start,
         issued_at=issued,
         source="forecast_api",
+        weather_input=weather,
     )
 
 

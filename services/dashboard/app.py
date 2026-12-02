@@ -1711,9 +1711,12 @@ def render_optimization_detail(ctx: Context) -> None:
         vss.get("base_source"), "알 수 없음"
     )
     window = f'{vss["start"]:%Y-%m-%d %H시}부터 24시간, ' if vss.get("start") is not None else ""
+    gen = {"v4": "v4: 예측구간 x 과거 오차 분포", "v3": "v3: 예측 수요 ±단계, 균등 확률"}.get(
+        vss.get("scenario_generator"), "생성기 알 수 없음"
+    )
     cond = (
         f" 계산 조건: {window}기준 {base}, "
-        f'시나리오 {vss["n_scenarios"]}개 (예측 수요를 단계별로 흔듦), '
+        f'시나리오 {vss["n_scenarios"]}개 ({gen}), '
         f'{logic.reserve_text(vss["reserve_ratio"], vss["reserve_mw"])}, '
         f'풀이 {vss["status"]} {vss["solve_time_s"]:.0f}초 '
         f"({limit})."

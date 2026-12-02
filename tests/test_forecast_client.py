@@ -21,7 +21,8 @@ def _load(name: str):
 
 
 fc = _load("forecast_client")
-CFG = fc.ForecastConfig(history_days=365, horizon_h=24, lead_h=13, timeout_s=1.0)
+CFG = fc.ForecastConfig(history_days=365, horizon_h=24, lead_h=13, timeout_s=1.0,
+                        weather_input="observed")
 VALUES = {"demand": 50000.0, "solar": -2.0, "wind": 300.0}
 MARGIN = {"demand": 4000.0, "solar": 500.0, "wind": 200.0}
 
@@ -106,3 +107,67 @@ def test_repo_config() -> None:
     cfg = fc.load_config()
     assert cfg.horizon_h == 24 and cfg.lead_h == 13 and cfg.steps == 36
     assert cfg.history_days >= 365 and cfg.timeout_s > 0
+
+
+# ── 예측 구간 기상 (weather_input) ───────────────────────────────────────────
+
+
+def _echo_weather_api(seen: list, honor: bool = True):
+    """weather_override 를 받으면 수요에 weather_input="forecast" 를 적어 돌려주는 forecast_api.
+
+    honor=False 면 옛 forecast_api 처럼 모르는 필드를 버린다 (weather_input 없음).
+    """
+    ends = {t: datetime(2026, 11, 2, 11) for t in fc.TARGETS}
+    inner = fake_forecast_api(ends, seen)
+
+    def post(payload, timeout_s):
+        body = inner(payload, timeout_s)
+        if honor:
+            for t, f in body["forecasts"].items():
+                used = "weather_override" in payload and t == "demand"
+                f["weather_input"] = "forecast" if used else "observed"
+        return body
+
+    return post
+
+
+def test_forecast_weather_is_sent_with_horizon_times(monkeypatch) -> None:
+    from dataclasses import replace
+
+    seen, asked = [], []
+
+    def override(times, decision):
+        asked.append((times, decision))
+        return [{"datetime": t.isoformat(), "temperature_c": 10.0, "irradiance": 0.0}
+                for t in times]
+
+    monkeypatch.setattr(fc.weather_forecast, "weather_override", override)
+    monkeypatch.setattr(fc, "_post", _echo_weather_api(seen))
+    base = fc.latest_base(datetime(2026, 11, 2, 12, tzinfo=fc.KST),
+                          replace(CFG, weather_input="forecast"))
+    assert base.weather_input == "forecast"
+    assert "weather_override" not in seen[0]  # 데이터 끝을 알아내는 첫 호출에는 안 보낸다
+    times, decision = asked[-1]
+    assert decision == datetime(2026, 11, 2, 11, tzinfo=fc.KST)
+    assert times[0] == decision + fc.HOUR and len(times) == CFG.steps  # 결정 시각 + 1h 부터 36시간
+    assert len(seen[-1]["weather_override"]) == CFG.steps
+
+
+@pytest.mark.parametrize("honor", [True, False], ids=["no-forecast", "old-forecast-api"])
+def test_forecast_weather_falls_back_to_observed(monkeypatch, honor) -> None:
+    """예보를 못 받거나, forecast_api 가 예보를 안 썼으면 관측 기상으로 다시 받고 그렇게 적는다."""
+    from dataclasses import replace
+
+    seen = []
+
+    def override(times, decision):
+        if honor:
+            raise fc.WeatherForecastError("Open-Meteo 응답 없음")
+        return [{"datetime": t.isoformat(), "temperature_c": 10.0} for t in times]
+
+    monkeypatch.setattr(fc.weather_forecast, "weather_override", override)
+    monkeypatch.setattr(fc, "_post", _echo_weather_api(seen, honor=honor))
+    base = fc.latest_base(datetime(2026, 11, 2, 12, tzinfo=fc.KST),
+                          replace(CFG, weather_input="forecast"))
+    assert base.weather_input == "observed"
+    assert "weather_override" not in seen[-1]

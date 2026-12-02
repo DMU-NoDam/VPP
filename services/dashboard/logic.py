@@ -453,6 +453,7 @@ def parse_stochastic_latest(data: dict) -> dict | None:
         # None 이면 제한 없음
         "time_limit_s": None if data.get("time_limit_s") is None else float(data["time_limit_s"]),
         "base_source": data["result"].get("base_source"),
+        "scenario_generator": data["result"].get("scenario_generator"),
         "start": pd.Timestamp(data["result"]["start"]) if data["result"].get("start") else None,
     })
     return out

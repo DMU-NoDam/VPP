@@ -23,7 +23,7 @@ from pathlib import Path
 from forecast_client import KST, resolve_base
 
 import stochastic
-from scenarios import generate, levels
+from scenarios import default_count, generate
 from shared.schemas import ScenarioRequest, SolverOptions, StochasticLatest, StochasticResponse
 from units import cfg_value, load_units, read_stochastic_yaml
 
@@ -104,7 +104,7 @@ class LatestStore:
             c = self.cfg
             return StochasticLatest(
                 state=self._state, computed_at=self._computed_at,
-                n_scenarios=len(levels(ScenarioRequest())), reserve_ratio=c.reserve_ratio,
+                n_scenarios=default_count(), reserve_ratio=c.reserve_ratio,
                 reserve_mw=c.reserve_mw,
                 shed_penalty_won_per_mwh=c.shed_penalty_won_per_mwh,
                 time_limit_s=c.time_limit_s, mip_gap=c.mip_gap,
@@ -128,14 +128,14 @@ def compute_once(
             return
         store.set_running()
         start = base.start or today_start(now)
-        scenarios = generate(ScenarioRequest(base=base)).scenarios
+        gen = generate(ScenarioRequest(base=base))
         result = stochastic.run(
-            load_units(), scenarios, stochastic.load_params(), start=start,
+            load_units(), gen.scenarios, stochastic.load_params(), start=start,
             reserve_ratio=cfg.reserve_ratio, reserve_mw=cfg.reserve_mw,
             shed_penalty=cfg.shed_penalty_won_per_mwh,
             opts=SolverOptions(time_limit_s=cfg.time_limit_s, mip_gap=cfg.mip_gap),
             compute_ws=False,
-        ).model_copy(update={"base_source": base.source})
+        ).model_copy(update={"base_source": base.source, "scenario_generator": gen.generator})
     except Exception as e:  # 스레드가 죽지 않게 모든 실패를 상태로 남긴다
         logger.exception("VSS 미리 계산 실패")
         store.set_error(f"{type(e).__name__}: {e}")
