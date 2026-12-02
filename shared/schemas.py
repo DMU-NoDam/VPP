@@ -95,7 +95,8 @@ class ScenarioProfile(BaseModel):
     solar_mw: list[float]
     wind_mw: list[float]
     # 90% 예측구간 반폭 (upper - 예측, MW). forecast_api 예측이면 채워진다.
-    # 참고용이다 — 시나리오 생성기는 쓰지 않는다 (formulation.md 7절)
+    # 시나리오 생성기 v4 는 demand_margin_mw 로 수요를 흔든다
+    # (없으면 v3 로 폴백, formulation.md 7절)
     demand_margin_mw: list[float] | None = None
     solar_margin_mw: list[float] | None = None
     wind_margin_mw: list[float] | None = None
@@ -148,7 +149,7 @@ class StochasticRequest(BaseModel):
     # 시작 시각을 쓰고 이 값은 무시한다. 그 밖에 None 이면 오늘 0시 (KST).
     start: datetime | None = None
     horizon_h: int | None = None  # 아직 쓰지 않는다. 시나리오 배열 길이가 계획 길이다
-    # scenarios 를 직접 주거나, 비우면 dispatch_api 가 예측 수요를 단계별로 흔들어 만든다.
+    # scenarios 를 직접 주거나, 비우면 dispatch_api 가 시나리오 생성기(기본 v4)로 만든다.
     scenarios: list[Scenario] | None = None
     generator: ScenarioGenerator | None = None
     demand_steps: int | None = Field(None, ge=1, le=25)

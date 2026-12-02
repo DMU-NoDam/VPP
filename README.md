@@ -9,7 +9,7 @@
 | 모듈 | 상태 | 위치 |
 | --- | --- | --- |
 | 데이터 수집 (KPX·SMP·기상청·K-water) | 구현 | `services/collector` |
-| 시계열 예측 `POST /api/v1/forecast` | 구현 (LightGBM 서빙, LSTM은 학습·비교만) | `services/forecast_api` |
+| 시계열 예측 `POST /api/v1/forecast` | 구현 (세 대상 모두 LSTM 서빙, LightGBM 은 비교·대체용) | `services/forecast_api` |
 | MILP 경제급전 `POST /api/v1/dispatch/milp` | 구현 (Rule-based 비교·ESS·탄소 포함) | `services/dispatch_api` |
 | 시나리오 생성 `POST /api/v1/scenarios` | 구현 (v4: 예측구간 x 과거 오차 분포, 10개) | `services/dispatch_api/scenarios.py` |
 | 선택 A: Two-Stage Stochastic + VSS | 구현 | `services/dispatch_api/stochastic.py` |
@@ -38,9 +38,11 @@
                               dashboard (8501) ───────────────────────── REST ──┘
 ```
 
+외부 API 는 collector 가 받는다. 예외는 dispatch_api 의 Open-Meteo 전날 기상 예보 하나다 (아래 dispatch_api).
+
 - **collector**: 기동 시 `data/csv`를 메모리에 올리고 `GET /data/{name}`으로 내보낸다. `COLLECT_ENABLED=true`면 마지막 시각 이후 결측 구간을 API로 백필하고 `INTERVAL_SEC`(기본 300초)마다 반복한다. 기본값은 `false`라 API 키 없이도 CSV 스냅샷만으로 전체 시스템이 뜬다.
-- **forecast_api**: `data/csv`를 직접 읽어 피처를 만들고 저장된 LightGBM 모델(`models/saved/`)로 예측한다. 요청마다 재학습하지 않는다.
-- **dispatch_api**: 급전 입력(수요·발전원별 출력·댐 저수율)은 `data/csv`를, 발전기·ESS·솔버 파라미터는 `config/`를 읽는다. 시나리오 기준 예측은 forecast_api를 REST로 부르고, 실패하면 `config/stochastic.yaml`의 `base_profile`로 폴백한다. 연료비는 collector REST → 실패 시 CSV 순으로 읽는다. 기동 시 백그라운드 스레드가 Two-Stage 결과를 미리 계산해 `/latest`로 제공한다.
+- **forecast_api**: `data/csv`를 직접 읽어 피처를 만들고 저장된 모델(`models/saved/`, 세 대상 모두 LSTM. 못 읽으면 LightGBM)로 예측한다. 요청마다 재학습하지 않는다. 요청에 `weather_override`(예측 구간 기상 예보)가 있으면 수요 예측에 관측값 대신 쓴다.
+- **dispatch_api**: 급전 입력(수요·발전원별 출력·댐 저수율)은 `data/csv`를, 발전기·ESS·솔버 파라미터는 `config/`를 읽는다. 시나리오 기준 예측은 forecast_api를 REST로 부르고, 실패하면 `config/stochastic.yaml`의 `base_profile`로 폴백한다. forecast_api 를 부를 때 수요 예측 구간의 기상으로 Open-Meteo 전날(48시간 전) 예보를 받아 넘기고(`weather_forecast.py`, 기온 보정용 관측은 collector REST), 못 받으면 관측 기상으로 폴백한다. 연료비는 collector REST → 실패 시 CSV 순으로 읽는다. 기동 시 백그라운드 스레드가 Two-Stage 결과를 미리 계산해 `/latest`로 제공한다.
 - **dashboard**: 설정 외의 모든 데이터를 세 서비스의 REST로 받는다. 응답이 없거나 아직 계약이 없는 패널은 목업으로 그리고 `목업` 태그를 단다.
 
 ## 실행 방법
@@ -95,13 +97,12 @@ docker-compose up --build
 
 ### 예측 (`services/forecast_api`)
 
-- 수요: 과거값 lag + 기온·CDD/HDD + 달력 피처로 1시간씩 이어서 예측 (recursive)
-- 태양광·풍력: 기상 + 달력 피처로 각 시각을 바로 예측 (direct). 태양광은 이용률로 학습 후 설비용량을 곱한다
-- 90% 예측구간: Conformal Prediction (calibration 4주 구간의 오차 분위수)
+- 서빙 모델: 세 대상 모두 LSTM (`models/saved/model_comparison.md` — 같은 시험 구간에서 기준을 통과한 모델 중 24h·168h 오차가 낮은 쪽). LSTM 을 못 읽으면 LightGBM 으로 대체한다
+- LSTM: 최근 24시간 시퀀스(1시간 전 값 + 기상 + 달력)로 1시간씩 이어서 예측. 태양광은 이용률로 학습 후 설비용량을 곱한다
+- LightGBM (대체용): 수요는 lag 피처로 이어서 예측 (recursive), 태양광·풍력은 기상 + 달력으로 각 시각을 바로 예측 (direct)
+- 90% 예측구간: Conformal Prediction (calibration 4주 구간의 오차 분위수). LSTM 은 "몇 시간 뒤 x 몇 시" 가변 폭
 - 학습은 오프라인 스크립트(`models/train_lgbm.py`, `models/train_lstm.py`)로 하고 결과를 `models/saved/`에 저장한다. 데이터 분할은 시간순 train / calib(4주) / test(2주)
-- 미래 기상은 기상청 예보 API를 아직 붙이지 않아 해당 시각 관측값으로 대신하고, 관측값도 없으면 시간대별 과거 평균으로 채운다
-
-세 대상 모두 LightGBM이 더 정확해 API는 LightGBM으로 서빙한다 (`model: "lstm"`은 501).
+- 미래 기상: 기본은 해당 시각 관측값을 예보 대용으로 쓰고 (관측값도 없으면 시간대별 과거 평균), 요청에 `weather_override` 가 있으면 수요는 그 예보를 쓴다. Day-ahead 시나리오 경로(dispatch_api)는 Open-Meteo 전날 예보를 넘긴다
 
 ### MILP 경제급전 (`services/dispatch_api`)
 
@@ -121,6 +122,8 @@ docker-compose up --build
 - 2단계(Real-time): 시나리오별 출력과 부하차단
 - 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 과거 37일 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
 - VSS = EEV − RP, `vss_pct` = VSS / EEV × 100
+- 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.1%): 계획일 2026-11-03 VSS 3.26%, 2026-11-04 VSS 4.60% (대시보드 VSS 타일). 하루치 값이라 날짜에 따라 3% 근처에서 달라질 수 있다
+- 대시보드 Two-Stage 탭의 발전원 조합 15개 비교는 `scripts/measure_vss_mix.py` 로 최신 계획일에 미리 계산한 `services/dashboard/vss_mix.json` 을 읽는다
 - 정식화와 측정 기록은 [docs/formulation.md](docs/formulation.md) 7~9장
 
 ### 대시보드 (`services/dashboard`)
@@ -155,7 +158,7 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 │   ├── settings.yaml         # 급전 horizon, 솔버, 예비율, 수력 제약
 │   ├── generators.yaml       # 발전기 유닛 파라미터
 │   ├── ess.yaml              # ESS 사양·운전 모드
-│   ├── stochastic.yaml       # 시나리오 생성기, Two-Stage, 미리 계산
+│   ├── stochastic.yaml       # 시나리오 생성기, Two-Stage, 미리 계산, 기준 예측·기상 예보 조회, 연료비 조회
 │   ├── scenario_v4.json      # 시나리오 v4 확률표 (scripts/build_scenario_v4.py 가 만듦)
 │   └── dashboard.yaml        # 알람·KPI 기준, 목업 값
 ├── data/csv/                 # 수집 데이터 스냅샷
@@ -163,7 +166,10 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 │   ├── formulation.md        # 수학적 정식화
 │   ├── api_spec.md           # 엔드포인트 요청/응답 샘플
 │   └── data_sources.md       # 데이터 출처
-├── scripts/measure_dispatch_kpi.py
+├── scripts/
+│   ├── measure_dispatch_kpi.py   # MILP KPI 측정
+│   ├── build_scenario_v4.py      # 시나리오 v4 확률표
+│   └── measure_vss_mix.py        # 발전원 조합별 VSS (Two-Stage 탭)
 ├── shared/                   # 공용 스키마(schemas.py)·상수
 ├── services/
 │   ├── collector/            # 수집기(sources/) + data_api
@@ -180,4 +186,4 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 | 이권희 | A 데이터·인프라 | collector 수집 파이프라인(KPX·data.go.kr·기상청·K-water), CSV 스냅샷과 data_api, `docs/data_sources.md`, 발전기 데이터 |
 | 최진솔 | B 예측 | forecast_api, LightGBM·LSTM 학습과 비교, Conformal 예측구간, 피처 엔지니어링 |
 | 육나윤 | C 최적화 | UC/ED MILP, Rule-based 베이스라인, ESS, 탄소 계산, 제약 사후 검증, config 로더, KPI 측정 스크립트, CI |
-| 민도현 | D 확률·문서·통합 | 시나리오 생성기, Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동, 대시보드, `formulation.md`·`api_spec.md` |
+| 민도현 | D 확률·문서·통합 | 시나리오 생성기(v4 확률표), Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동·전날 기상 예보 입력, 발전원 조합별 VSS, 대시보드, `formulation.md`·`api_spec.md` |

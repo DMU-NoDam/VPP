@@ -348,7 +348,8 @@ def forecast_result(ctx: Context) -> tuple[pd.DataFrame, dict, bool, float | Non
 def stochastic_result(ctx: Context, label: str = "") -> tuple[dict, str]:
     """(VSS 요약, 출처 태그). dispatch_api 의 미리 계산 결과를 쓰고, 없으면 목업.
 
-    결과에는 계산 조건(seed·예비율·계산 시각)이 같이 들어 있다 (logic.parse_stochastic_latest).
+    결과에는 계산 조건(예비율·계산 시각·시나리오 생성기)이 같이 들어 있다
+    (logic.parse_stochastic_latest).
     """
     prefix = f"{label} " if label else ""
     res = (

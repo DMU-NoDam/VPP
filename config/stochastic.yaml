@@ -74,8 +74,8 @@ request_defaults:
       [가정] 1단계 고정 예비력. 전력시장운영규칙 별표3 의 운영예비력(주파수제어 700 + 1차 1,000
       + 2차 1,400 + 3차 1,400 = 4,500MW) 중 주파수제어 예비력 700MW 만 건다. 불확실성은 시나리오로
       직접 다루므로 나머지 단계는 걸지 않았다. 예비력을 키울수록 VSS 는 줄어든다
-      (formulation.md 8.2 스윕: 0MW 8.18%, 700MW 4.83%, 1,700MW 2.56%,
-      3,100MW 1.18%, 4,500MW 0.16%. 저장소 코드로 다시 잰 700MW 평균은 4.51%)
+      (formulation.md 8.2 스윕, v2 생성기 시점 측정: 0MW 8.18%, 700MW 4.83%, 1,700MW 2.56%,
+      3,100MW 1.18%, 4,500MW 0.16%. 저장소 코드로 다시 잰 700MW 평균은 4.51%. v4 로는 다시 재지 않았다)
   shed_penalty:
     value: 3093000
     unit: KRW/MWh
@@ -89,7 +89,7 @@ request_defaults:
     source: >-
       제한 없음 (null). 과제 원문의 10초 기준(L281)은 MILP API 에만 해당하고
       Stochastic 응답시간 기준은 원문에 없다. 시간 제한에 걸리면 해가 나빠져 VSS 를 믿을 수 없다
-      (2026-11-02 측정: 25기 x 시나리오 10개, RP·EV·EEV 합계 55~64초)
+      (2026-11-02 v2 시나리오 측정: 25기 x 10개, RP·EV·EEV 합계 55~64초. v4 로는 21기 7~15초, 2026-12-02)
   mip_gap:
     value: 0.005
     unit: ratio
@@ -100,7 +100,7 @@ request_defaults:
 # 그래서 서버가 켜질 때와 refresh_interval 마다 백그라운드로 한 번 풀어 두고
 # GET /api/v1/dispatch/stochastic/latest 로 마지막 결과를 내준다.
 # forecast_api 가 응답하지 않아 base_profile 로 계산한 결과면 retry_interval 마다 다시 시도한다.
-# 당일 기동 없음, 예비력 700MW, K 3,093원/kWh. 시나리오는 scenario_generator 기본값 (수요 ±2~10%, 10개).
+# 당일 기동 없음, 예비력 700MW, K 3,093원/kWh. 시나리오는 scenario_generator 기본값 (v4, 10개).
 
 precompute:
   enabled: true
@@ -207,7 +207,9 @@ scenario_generator:
   check_demand_bias:
     value: 1.0
     unit: "%"
-    source: "[가정] 확률 가중 평균 수요 vs 기준 예측 허용 편향 (위·아래 대칭이라 정상이면 0)"
+    source: >-
+      [가정] 확률 가중 평균 수요 vs 기준 예측 허용 편향. v3 는 위·아래 대칭이라 정상이면 0,
+      v4 는 과거 오차가 위로 치우쳐 (E[u] +0.150) 0 이 아니다 (11/3 +0.81%)
 
   # 폴백 기준 예측. 요청의 base 가 null 이고 forecast_api 도 실패하면 쓴다 (아래 forecast 블록).
   base_profile:

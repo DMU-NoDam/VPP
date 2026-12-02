@@ -97,10 +97,10 @@
   LightGBM direct(태양광·풍력)는 "몇 시"별 margin(태양광은 밤에 거의 0). LSTM은 `saved/{target}_lstm_eval.json`.
 - 단위: `demand`·`solar`·`wind` 모두 MW (발전량은 `trading_by_fuel.trade_mwh` 1시간 거래량 = 평균 MW).
 - 태양광/풍력 예측은 `trading_by_fuel`의 마지막 시각 다음 시간부터 시작한다 (수요보다 데이터가 짧을 수 있음).
-- 미래 기상(기온·일사량·풍속)은 예보 API가 없어서 해당 시각의 관측값을 예보 대용으로 쓰고(완벽한 예보 가정),
-  관측값도 없으면 과거 시간대별 평균을 쓴다. 실제 운영 시에는 예보 오차만큼 성능이 낮아질 수 있다.
-  요청에 `weather_override` 가 있으면 수요의 그 시각·값은 예보를 쓴다 (dispatch_api 가 Open-Meteo 전날 예보로 채운다,
-  formulation.md 7.2). 응답의 `weather_input` 이 실제로 쓴 기상이다 (`forecast` / `observed`, 태양광·풍력은 항상 `observed`).
+- 미래 기상(기온·일사량·풍속): 요청에 `weather_override` 가 있으면 수요의 그 시각·값은 그 예보를 쓴다. dispatch_api 의
+  Day-ahead 경로는 Open-Meteo 전날(48시간 전) 예보로 채운다 (formulation.md 7.2). 없으면 (태양광·풍력은 항상) 해당 시각의
+  관측값을 예보 대용으로 쓰고 (완벽한 예보 가정이라 오차가 작게 잡힌다), 관측값도 없으면 과거 시간대별 평균을 쓴다.
+  응답의 `weather_input` 이 실제로 쓴 기상이다 (`forecast` / `observed`).
 
 에러:
 
@@ -362,8 +362,8 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 적용된다.
 
 > **기본값은 시간 제한 없음이다** (`config/stochastic.yaml` 의 `request_defaults.time_limit: null`).
-> 21기 x 시나리오 10개에서 RP·EV·EEV 를 모두 푸는 데 1~2분 걸린다 (2026-11-12 로컬 측정, forecast_api
-> 기준 예측: 빈 요청(gap 0.5%) 77초, `precompute` 조건(gap 0.1%) 113초 — 113초는 다른 계산과 CPU 를 나눠 쓴 값).
+> 21기 x 시나리오 10개에서 RP·EV·EEV 를 모두 푸는 데 v4 시나리오로 7~15초 걸린다 (2026-12-02 로컬 측정, `precompute`
+> 조건 gap 0.1%: 계획일 11/4 7초, 11/3 14초). 예전 v2 시나리오에서는 1~2분 걸렸다 (2026-11-12, 77초·113초).
 > WS 를 켜면 시나리오 수만큼 더 걸린다. 시간 제한을 주면 RP 가 덜 풀려 VSS 가 음수로 나올 수 있다
 > (예전 측정: 10초 제한에서 `status: time_limit`, `vss_pct` −36.8%). 대시보드 VSS 타일은 미리 계산해 둔
 > `GET /dispatch/stochastic/latest` 를 쓴다.
@@ -427,7 +427,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 |---|---|
 | `status` | RP·EV·EEV 가 모두 `optimal` 이면 `optimal`, 아니면 RP → EV → EEV 순으로 처음 `optimal` 이 아닌 상태 (`feasible` · `time_limit` 등). `optimal` 이 아니면 VSS 를 믿지 않는다 |
 | `solve_time_s` | RP·EV·EEV(·WS) 전체 풀이 시간 |
-| `first_stage` | 유닛 x 시간 (25기 x 24h = 600행). `on` 은 1단계 기동계획 $u$. 1단계에는 출력 변수가 없어서 `p_mw` 는 시나리오 기대 출력 $\sum_s p_s P_{i,t,s}$ 다 |
+| `first_stage` | 유닛 x 시간 (21기 x 24h = 504행). `on` 은 1단계 기동계획 $u$. 1단계에는 출력 변수가 없어서 `p_mw` 는 시나리오 기대 출력 $\sum_s p_s P_{i,t,s}$ 다 |
 | `expected_cost` | 시나리오 비용의 확률 가중 평균 (= RP 기대비용). `fuel_won` = 증분 연료비 + 무부하비 (8.3), `startup_won` = 1단계 기동비 + 당일 추가 기동비, `recourse_won` = 예비력 부족 페널티 (가정 항, 모든 시나리오에 같다), `shed_won` = 부하차단 페널티 |
 | `expected_hours` | 시간별 수급의 확률 가중 평균. `reserve_pct` 의 공급능력은 가동 유닛 상한 합 + 태양광 + 풍력. `ess_mw` 는 항상 0 |
 | `scenarios[]` | 시나리오별 `cost`, `shed_mwh`, `rt_adjust_mwh` (기대 출력 대비 그 시나리오 출력의 편차 $\sum\lvert P_s - E[P]\rvert$), `hours` |
@@ -464,7 +464,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
       "reserve_pct": 14.2, "shed_mw": 0.0, "ess_mw": 0.0, "co2_t": 31500.0 }
   ],
   "scenarios": [
-    { "scenario_id": "D-10", "probability": 0.1,
+    { "scenario_id": "U-0.69", "probability": 0.081,
       "cost": { "fuel_won": 1.49e10, "startup_won": 3.1e8, "recourse_won": 2.0e8,
                 "shed_won": 0.0, "total_won": 1.541e10 },
       "shed_mwh": 0.0, "rt_adjust_mwh": 1850.0, "hours": null }
@@ -481,8 +481,8 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 ## GET /api/v1/dispatch/stochastic/latest
 
-대시보드 VSS 타일용. dispatch_api 가 켜질 때와 `refresh_hours` 마다 백그라운드로 Two-Stage 를 한 번 풀어 두고,
-이 엔드포인트는 마지막 결과를 바로 돌려준다 (풀이 자체는 1분 안팎). 계산 조건은 `config/stochastic.yaml` 의
+대시보드 VSS 타일용. dispatch_api 가 켜질 때와 `precompute.refresh_interval`(24h) 마다 백그라운드로 Two-Stage 를 한 번 풀어 두고,
+이 엔드포인트는 마지막 결과를 바로 돌려준다 (풀이 자체는 v4 로 10초 안팎). 계산 조건은 `config/stochastic.yaml` 의
 `precompute` 블록이다 (예비력 700MW, 시간 제한 없음, gap 0.1%). 시나리오는 `scenario_generator` 기본값 (v4, 10개 — 결과의 `scenario_generator` 에 실제로 쓴 생성기). 기준 예측은
 `/scenarios` 와 같이 forecast_api 에서 받고 (실패하면 `base_profile`), 계획 구간은 그 예측 구간이다
 (`result.start`, `result.base_source`). `base_profile` 로 폴백한 결과면 (`base_source: "config"`)
@@ -500,12 +500,18 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 ```json
 {
-  "state": "done", "computed_at": "2026-11-02T21:10:00+09:00",
+  "state": "done", "computed_at": "2026-12-02T16:14:02+09:00",
   "n_scenarios": 10, "reserve_ratio": 0.0, "reserve_mw": 700.0,
   "shed_penalty_won_per_mwh": 3093000.0,
   "time_limit_s": null, "mip_gap": 0.001,
-  "result": { "status": "optimal", "solve_time_s": 34.5, "start": "2026-09-27T01:00:00+09:00",
-              "base_source": "forecast_api", "vss": { "vss_pct": 0.0, "...": "..." }, "...": "..." },
+  "result": { "status": "optimal", "solve_time_s": 7.0, "start": "2026-11-04T00:00:00+09:00",
+              "base_source": "forecast_api", "scenario_generator": "v4",
+              "vss": { "rp_won": 95460000000.0, "eev_won": 100060000000.0, "vss_pct": 4.60, "...": "..." },
+              "...": "..." },
   "error": null
 }
 ```
+
+대시보드 Two-Stage 탭 (발전원 조합 15개 VSS 비교) 은 API 를 부르지 않는다. 조합마다 풀이가 오래 걸려
+`scripts/measure_vss_mix.py` 가 최신 계획일로 미리 계산한 `services/dashboard/vss_mix.json` 을 읽는다
+(`generator`, `generator_note`, `weather_input` 키에 계산 조건이 남는다). 기준 조합 (4개 전체) 값은 이 API 의 VSS 와 같다.
