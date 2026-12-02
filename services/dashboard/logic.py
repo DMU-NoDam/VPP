@@ -196,8 +196,7 @@ def cfg_value(node: Any, unit: str) -> Any:
 _CRISIS_UNITS = {"demand_mult": "ratio", "capacity_delta_mw": "MW", "solar_mult": "ratio"}
 # 페이지 초기값 필드 → (unit, 형). compute_ws 같은 bool 은 숫자가 아니라 그대로 둔다
 _PAGE_FIELDS: dict[str, tuple[str, type]] = {
-    "n_scenarios": ("count", int), "n_samples": ("count", int), "seed": ("-", int),
-    "sigma_scale": ("-", float), "demand_ar": ("-", float),
+    "n_scenarios": ("count", int), "demand_steps": ("count", int), "demand_step_pct": ("%", float),
     "time_limit_s": ("s", int), "mip_gap_pct": ("%", float),
 }
 
@@ -449,7 +448,6 @@ def parse_stochastic_latest(data: dict) -> dict | None:
     out.update({
         "state": data["state"],
         "computed_at": pd.Timestamp(data["computed_at"]) if data.get("computed_at") else None,
-        "seed": int(data["seed"]),
         "reserve_ratio": float(data["reserve_ratio"]),
         "reserve_mw": float(data.get("reserve_mw") or 0.0),
         # None 이면 제한 없음

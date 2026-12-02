@@ -93,9 +93,8 @@ class ScenarioProfile(BaseModel):
     demand_mw: list[float]
     solar_mw: list[float]
     wind_mw: list[float]
-    # 90% 예측구간 반폭 (upper - 예측, MW). forecast_api 예측이면 채워지고
-    # 시나리오 오차 σ 를 정한다.
-    # None 이면 config 의 fallback_sigma (%) 를 쓴다
+    # 90% 예측구간 반폭 (upper - 예측, MW). forecast_api 예측이면 채워진다.
+    # 참고용이다 — 시나리오 생성기는 쓰지 않는다 (formulation.md 7절)
     demand_margin_mw: list[float] | None = None
     solar_margin_mw: list[float] | None = None
     wind_margin_mw: list[float] | None = None
@@ -108,33 +107,19 @@ class ScenarioProfile(BaseModel):
 class ScenarioRequest(BaseModel):
     """None 인 필드는 dispatch_api 가 config/stochastic.yaml 의 scenario_generator 값으로 채운다."""
 
-    n_scenarios: int | None = Field(None, ge=1, le=50)   # 축약 후 개수 (요구사항: 10개 이상)
-    n_samples: int | None = Field(None, ge=50, le=2000)  # 축약 전 표본 수 (거리 행렬 n² 상한)
-    seed: int | None = None
-    sigma_scale: float | None = Field(None, gt=0)  # σ 배율. 1 = 예측구간 그대로 (민감도 분석용)
-    demand_ar: float | None = Field(None, ge=0, lt=1)  # 오차 시간 상관 (AR(1) 계수)
-    solar_ar: float | None = Field(None, ge=0, lt=1)
-    wind_ar: float | None = Field(None, ge=0, lt=1)
-    solar_capacity_mw: float | None = None
-    wind_capacity_mw: float | None = None
+    # 수요를 ±demand_step_pct x k (k = 1..demand_steps) 로 흔든다 → 시나리오 2 x demand_steps 개
+    demand_steps: int | None = Field(None, ge=1, le=25)
+    demand_step_pct: float | None = Field(None, gt=0, lt=100)
     # None 이면 forecast_api 예측, 실패하면 config 의 base_profile
     base: ScenarioProfile | None = None
 
 
 class ScenarioDetail(Scenario):
-    label: str                 # 사후 라벨. 예: "고수요·흐림"
+    label: str                 # 예: "수요 +4%"
     peak_net_load_mw: float    # 순부하 = 수요 - 태양광 - 풍력
     demand_dev_pct: float      # 기준 예측 대비 일간 에너지 편차
     solar_dev_pct: float
     wind_dev_pct: float
-
-
-class Band(BaseModel):
-    """축약 전 표본의 시간별 분위수."""
-
-    p5: list[float]
-    p50: list[float]
-    p95: list[float]
 
 
 class ScenarioCheck(CheckItem):
@@ -143,27 +128,23 @@ class ScenarioCheck(CheckItem):
 
 class ScenarioSetResponse(BaseModel):
     horizon_h: int
-    n_samples: int
-    seed: int
     base: ScenarioProfile
-    scenarios: list[ScenarioDetail]   # 순부하 피크 내림차순
-    net_load_band: Band
-    demand_band: Band
+    scenarios: list[ScenarioDetail]   # 수요가 낮은 쪽부터
     checks: list[ScenarioCheck]
 
 
 class StochasticRequest(BaseModel):
     """None 인 숫자 필드는 dispatch_api 가 config/stochastic.yaml 값으로 채운다
-    (seed·n_scenarios 는 scenario_generator, 나머지는 request_defaults)."""
+    (demand_steps·demand_step_pct 는 scenario_generator, 나머지는 request_defaults)."""
 
     # 계획 시작 시각. dispatch_api 가 forecast_api 예측으로 시나리오를 만들면 예측 구간의
     # 시작 시각을 쓰고 이 값은 무시한다. 그 밖에 None 이면 오늘 0시 (KST).
     start: datetime | None = None
     horizon_h: int | None = None  # 아직 쓰지 않는다. 시나리오 배열 길이가 계획 길이다
-    # scenarios 를 직접 주거나, 비우면 dispatch_api 가 예측+잔차로 n_scenarios 개 만든다.
+    # scenarios 를 직접 주거나, 비우면 dispatch_api 가 예측 수요를 단계별로 흔들어 만든다.
     scenarios: list[Scenario] | None = None
-    n_scenarios: int | None = None
-    seed: int | None = None
+    demand_steps: int | None = Field(None, ge=1, le=25)
+    demand_step_pct: float | None = Field(None, gt=0, lt=100)
     # 시나리오 생성용 기준 예측. None 이면 forecast_api, 실패하면 config 의 base_profile
     base: ScenarioProfile | None = None
     compute_ws: bool = False  # True 면 WS·EVPI 도 계산 (시나리오 수만큼 더 풀어 느려짐)
@@ -225,7 +206,6 @@ class StochasticLatest(BaseModel):
 
     state: Literal["pending", "running", "done", "error", "disabled"]
     computed_at: datetime | None = None
-    seed: int
     n_scenarios: int
     reserve_ratio: float
     reserve_mw: float

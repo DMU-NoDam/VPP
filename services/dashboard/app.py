@@ -1713,11 +1713,11 @@ def render_optimization_detail(ctx: Context) -> None:
     window = f'{vss["start"]:%Y-%m-%d %H시}부터 24시간, ' if vss.get("start") is not None else ""
     cond = (
         f" 계산 조건: {window}기준 {base}, "
-        f'시나리오 {vss["n_scenarios"]}개 (seed {vss["seed"]}), '
+        f'시나리오 {vss["n_scenarios"]}개 (예측 수요를 단계별로 흔듦), '
         f'{logic.reserve_text(vss["reserve_ratio"], vss["reserve_mw"])}, '
         f'풀이 {vss["status"]} {vss["solve_time_s"]:.0f}초 '
         f"({limit})."
-        if "seed" in vss else ""
+        if "reserve_ratio" in vss else ""
     )
     st.caption(
         "VSS = EEV − RP, VSS% = VSS / EEV. EEV 는 평균 시나리오(EV) 해의 1단계를 고정하고 "

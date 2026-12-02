@@ -358,20 +358,24 @@ def test_api_stochastic(monkeypatch) -> None:
     assert {"rp_won", "eev_won", "vss_pct", "target_met"} <= data["vss"].keys()
 
 
-@pytest.mark.parametrize(("seed", "expected"), [(0, 0), (7, 7), (None, 42)])
-def test_api_generated_scenarios_use_given_seed(seed, expected, result, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [({}, 10), ({"demand_steps": 6}, 12), ({"demand_steps": 6, "demand_step_pct": 1.0}, 12)],
+)
+def test_api_generated_scenarios_use_given_steps(body, expected, result, monkeypatch) -> None:
     main = _load("main")
     real_generate, seen = main.generate, []
 
     def generate(req):
-        seen.append(req.seed)
-        return real_generate(req)
+        res = real_generate(req)
+        seen.append(len(res.scenarios))
+        return res
 
     monkeypatch.setattr(main, "generate", generate)
     monkeypatch.setattr(main, "load_units", lambda ids=None: FLEET)
     monkeypatch.setattr(main.stochastic, "run", lambda *a, **k: result)
     r = TestClient(main.app).post(
-        "/api/v1/dispatch/stochastic", json={"start": "2026-09-22T00:00:00", "seed": seed}
+        "/api/v1/dispatch/stochastic", json={"start": "2026-09-22T00:00:00", **body}
     )
     assert r.status_code == 200, r.text
     assert seen == [expected]
@@ -394,21 +398,21 @@ def test_precompute_config_reads_yaml(tmp_path, monkeypatch) -> None:
 
     precompute = _load("precompute")
     raw = units.read_stochastic_yaml()
-    raw["precompute"]["seed"]["value"] = 7
+    raw["precompute"]["reserve_mw"]["value"] = 500
     raw["precompute"]["reserve_ratio"]["value"] = 0.0
     raw["precompute"]["unknown"] = 1
     f = tmp_path / "stochastic.yaml"
     f.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
     monkeypatch.delenv("PRECOMPUTE_ENABLED", raising=False)
     cfg = precompute.load_config(f)
-    assert cfg.seed == 7 and cfg.reserve_ratio == 0.0 and cfg.enabled
+    assert cfg.reserve_mw == 500 and cfg.reserve_ratio == 0.0 and cfg.enabled
     monkeypatch.setenv("PRECOMPUTE_ENABLED", "false")
     assert not precompute.load_config(f).enabled
 
 
 def test_precompute_repo_config_matches_measurement_table() -> None:
     cfg = _load("precompute").load_config()
-    assert (cfg.seed, cfg.n_scenarios, cfg.reserve_ratio, cfg.reserve_mw) == (1, 10, 0.0, 700.0)
+    assert (cfg.reserve_ratio, cfg.reserve_mw) == (0.0, 700.0)
     assert cfg.shed_penalty_won_per_mwh == 3_093_000
     assert (cfg.refresh_hours, cfg.retry_minutes) == (24, 5)
 
@@ -474,7 +478,8 @@ def test_api_stochastic_latest(monkeypatch) -> None:
     assert r.status_code == 200
     data = r.json()
     assert data["state"] == "disabled" and data["result"] is None
-    assert data["seed"] == 1 and data["reserve_ratio"] == 0.0 and data["reserve_mw"] == 700.0
+    assert data["n_scenarios"] == 10  # scenario_generator 기본값 (수요 ±5단계)
+    assert data["reserve_ratio"] == 0.0 and data["reserve_mw"] == 700.0
 
 
 # ── config/stochastic.yaml ({value, unit, source}) ──────────────────────────

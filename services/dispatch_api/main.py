@@ -26,7 +26,7 @@ from loaders.config_loader import ConfigError
 from loaders.data_loader import DataError
 from milp import SolverUnavailableError
 from precompute import today_start
-from scenarios import generate, with_defaults
+from scenarios import generate
 from shared.constants import API_PREFIX
 from shared.schemas import (
     MilpRequest,
@@ -110,8 +110,10 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
             base_source = base.source or "config"
             if base.start is not None:
                 start = base.start
-        # 비운 seed·n_scenarios 는 config 의 scenario_generator 값 (seed=0 도 그대로 쓴다)
-        gen = with_defaults(ScenarioRequest(n_scenarios=req.n_scenarios, seed=req.seed, base=base))
+        # 비운 demand_steps·demand_step_pct 는 generate 가 config 의 scenario_generator 값으로 채움
+        gen = ScenarioRequest(
+            demand_steps=req.demand_steps, demand_step_pct=req.demand_step_pct, base=base
+        )
         scenarios = generate(gen).scenarios
     if len({len(s.demand_mw) for s in scenarios}) != 1:
         raise HTTPException(422, "시나리오 길이가 서로 다르다")

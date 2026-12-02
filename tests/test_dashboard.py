@@ -999,7 +999,7 @@ def test_build_view_adds_required_panels(settings) -> None:
     peak = logic.parse_milp(_milp_response())  # peak_shaving 계획 (fixture 는 피크 5% 감소)
     realtime = {"ts": pd.Timestamp("2026-11-27 10:05"), "demand_mw": 60_000.0,
                 "supply_mw": 63_600.0, "reserve_pct": 6.0}
-    vss = {"vss_pct": 3.5, "n_scenarios": 10, "seed": 42}
+    vss = {"vss_pct": 3.5, "n_scenarios": 10}
     view = _vpp_view().build_view(_plan_milp(), pd.DataFrame(), {}, settings, smp=None, now_hour=0,
                                   realtime=realtime, peak=peak, vss=vss)
     rt = view["realtime"]
@@ -1528,14 +1528,14 @@ def test_real_utilization_top_and_rest() -> None:
 
 def test_parse_stochastic_latest() -> None:
     latest = {
-        "state": "running", "computed_at": "2026-10-23T15:31:00+09:00", "seed": 1,
+        "state": "running", "computed_at": "2026-10-23T15:31:00+09:00",
         "n_scenarios": 10, "reserve_ratio": 0.1, "shed_penalty_won_per_mwh": 1e7,
         "time_limit_s": 60.0, "mip_gap": 0.001, "result": logic.sample_stochastic(),
         "error": None,
     }
     data = logic.parse_stochastic_latest(latest)
     assert data["vss_pct"] == pytest.approx(3.51, abs=0.01)
-    assert data["seed"] == 1 and data["reserve_ratio"] == 0.1 and data["state"] == "running"
+    assert data["n_scenarios"] == 10 and data["reserve_ratio"] == 0.1 and data["state"] == "running"
     assert data["computed_at"].hour == 15
     assert logic.parse_stochastic_latest({**latest, "result": None}) is None
     # 제한 없음(null)과 예측 출처
@@ -1647,8 +1647,7 @@ def test_real_hourly_table() -> None:
 
 def test_page_defaults_keep_types(settings) -> None:
     scn = settings.page_defaults["scenarios"]
-    assert isinstance(scn["seed"], int) and isinstance(scn["n_samples"], int)
-    assert isinstance(scn["sigma_scale"], float)
+    assert isinstance(scn["demand_steps"], int) and isinstance(scn["demand_step_pct"], float)
     sto = settings.page_defaults["stochastic_test"]
     # null(제한 없음)은 None 으로 그대로 둔다
     assert sto["time_limit_s"] is None and sto["compute_ws"] is False

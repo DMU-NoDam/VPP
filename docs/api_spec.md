@@ -270,77 +270,69 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 ## POST /api/v1/scenarios (dispatch_api `:8002`)
 
 불확실성 시나리오 생성기. 스키마: `shared/schemas.py` 의 `ScenarioRequest` / `ScenarioSetResponse`.
-방법은 [formulation.md](formulation.md) 7절. 모든 필드를 비울 수 있고(`{}` 만 보내도 된다), 비운 필드는
-`config/stochastic.yaml` 의 `scenario_generator` 값으로 채운다. 아래 요청 예시의 숫자가 현재 config 값이다.
+방법은 [formulation.md](formulation.md) 7절: 기준 예측의 **수요만** ±`demand_step_pct` x k (k = 1..`demand_steps`)
+로 흔들고, 태양광·풍력은 예측 그대로, 확률은 모두 같다. 무작위가 없어 같은 기준 예측이면 항상 같은 결과다.
+모든 필드를 비울 수 있고(`{}` 만 보내도 된다), 비운 필드는 `config/stochastic.yaml` 의 `scenario_generator`
+값으로 채운다. 아래 요청 예시의 숫자가 현재 config 값이다.
 
 요청:
 
 ```json
-{ "n_scenarios": 10, "n_samples": 300, "seed": 42,
-  "sigma_scale": 1.0, "demand_ar": 0.9, "solar_ar": 0.7, "wind_ar": 0.85,
-  "solar_capacity_mw": 12000.0, "wind_capacity_mw": 8000.0,
-  "base": null }
+{ "demand_steps": 5, "demand_step_pct": 2.0, "base": null }
 ```
 
 | 필드 | 설명 |
 |---|---|
-| `sigma_scale` | σ 배율 (> 0). 1 이면 σ = forecast_api 90% 구간 반폭 / 1.645 그대로. 민감도 분석용 |
-| `demand_ar`·`solar_ar`·`wind_ar` | 오차의 시간 상관 AR(1) 계수 (0 이상 1 미만, 범위 밖이면 422) |
+| `demand_steps` | 위·아래 단계 수 $n$ (1~25). 시나리오는 $2n$ 개 |
+| `demand_step_pct` | 단계당 수요 변화폭 (%, 0 초과 100 미만). 기본 5단계 x 2% → ±2·4·6·8·10% |
 | `base` | 기준 예측 (`ScenarioProfile`). 비우면 아래 "기준 예측" |
 
-`n_scenarios` 1~50, `n_samples` 50~2000, 범위 밖이면 422.
+범위 밖이면 422.
 
 **기준 예측 (forecast_api 연동).** `base` 를 비우면 dispatch_api 가 forecast_api `POST /forecast` 로
-수요·태양광·풍력의 예측과 90% 구간을 받는다 (`config/stochastic.yaml` 의 `forecast` 블록).
+수요·태양광·풍력의 예측을 받는다 (`config/stochastic.yaml` 의 `forecast` 블록).
 
 - Day-ahead 조건: 계획일 D 의 0~23시를 전날 11시까지의 데이터로 예측한다 (`lead` 13h → 13~36시간 뒤).
   forecast_api 에 `end_date` = 결정 시각, `horizon_hours` = 36 으로 요청하고 뒤의 24시간을 쓴다.
-- 세 target 의 데이터 끝 시각이 다르면 (2026-11-03 기준 수요 10/26, 태양광·풍력 9/27) 세 target 이 모두
-  결정 시각까지 데이터가 있는 가장 최근 D 를 쓴다 (지금은 9/27 11시 데이터로 9/28).
-- 구간 반폭은 `upper_bound − predicted` 다 (`lower_bound` 는 0 에서 잘려 있어 쓰지 않는다). 시나리오 오차
-  σ = 반폭 / 1.645 x `sigma_scale` (formulation.md 7.3).
+- 세 target 의 데이터 끝 시각이 다르면 세 target 이 모두 결정 시각까지 데이터가 있는 가장 최근 D 를 쓴다.
 - 태양광·풍력의 음수 예측은 0 으로 둔다. forecast_api 의 `wind` 는 풍력 단독이다.
-- forecast_api 를 쓸 수 없으면 `scenario_generator.base_profile` (구간 없음) 로 폴백하고, σ 는
-  `fallback_sigma` (예측값 대비 %) 다.
+- forecast_api 를 쓸 수 없으면 `scenario_generator.base_profile` 로 폴백한다.
 - 🟨 `end_date` 에 시각(`"2026-09-27 11:00:00"`)을 넣는 것은 forecast_api 스키마 설명(YYYY-MM-DD)에 없는
   사용법이다. 동작은 확인했고 B 와 계약으로 맞춰야 한다.
 
 응답의 `base` 에 쓴 기준 예측이 그대로 실린다: `source` (`forecast_api` / `config`), `start` (계획 첫 시각),
-`issued_at` (예측에 쓴 데이터의 마지막 시각), `*_margin_mw` (90% 구간 반폭, config 면 `null`).
+`issued_at` (예측에 쓴 데이터의 마지막 시각), `*_margin_mw` (90% 구간 반폭, 참고용 — 생성에는 쓰지 않는다.
+config 면 `null`).
 
-응답 (배열은 24개 중 앞부분만):
+응답 (배열은 24개 중 앞 2개, 시나리오는 10개 중 마지막 1개만):
 
 ```json
 {
-  "horizon_h": 24, "n_samples": 300, "seed": 42,
-  "base": { "demand_mw": [51901.5, 49795.8], "solar_mw": [3.8, 3.8], "wind_mw": [179.0, 209.0],
-            "demand_margin_mw": [4396.3, 4396.3], "solar_margin_mw": [15.1, 13.7],
-            "wind_margin_mw": [194.0, 214.7],
-            "start": "2026-09-28T00:00:00+09:00", "issued_at": "2026-09-27T11:00:00+09:00",
+  "horizon_h": 24,
+  "base": { "demand_mw": [58722.1, 56603.9], "solar_mw": [0.0, 0.0], "wind_mw": [408.4, 402.0],
+            "demand_margin_mw": [1857.2, 1831.7], "solar_margin_mw": [42.1, 38.9],
+            "wind_margin_mw": [264.9, 294.0],
+            "start": "2026-11-03T00:00:00+09:00", "issued_at": "2026-11-02T11:00:00+09:00",
             "source": "forecast_api" },
   "scenarios": [
-    { "scenario_id": "S01", "probability": 0.06, "label": "고수요",
-      "peak_net_load_mw": 75921.5, "demand_dev_pct": 4.67, "solar_dev_pct": -10.48, "wind_dev_pct": -10.57,
-      "demand_mw": [51112.5, 49630.4], "solar_mw": [0.0, 3.1], "wind_mw": [264.5, 245.5] }
+    { "scenario_id": "D+10", "probability": 0.1, "label": "수요 +10%",
+      "peak_net_load_mw": 75385.5, "demand_dev_pct": 10.0, "solar_dev_pct": 0.0, "wind_dev_pct": 0.0,
+      "demand_mw": [64594.3, 62264.3], "solar_mw": [0.0, 0.0], "wind_mw": [408.4, 402.0] }
   ],
-  "net_load_band": { "p5": [47719.8, 45733.8], "p50": [51597.6, 49508.3], "p95": [55322.6, 53710.9] },
-  "demand_band":   { "p5": [47887.2, 45959.0], "p50": [51769.5, 49730.3], "p95": [55477.0, 53911.3] },
   "checks": [
+    { "name": "시나리오 수 ≥ 10", "ok": true, "detail": "10개" },
     { "name": "확률 합 = 1", "ok": true, "detail": "1.000000" },
-    { "name": "수요 표본의 예측구간 적중률 ≈ 90%", "ok": true,
-      "detail": "표본 x 시간 중 forecast_api 90% 구간 안 90.3% (허용 ±3%p)" }
+    { "name": "기대 수요 편향 ≤ 1%", "ok": true, "detail": "확률 가중 평균 vs 기준 예측 0.00%" },
+    { "name": "물리 범위", "ok": true, "detail": "수요 ≥ 0. 0 에서 자른 값 0개" }
   ]
 }
 ```
 
-(2026-11-03 로컬 실행값, `{}` 요청. 숫자는 소수 일부를 줄였다.)
+(2026-12-02 로컬 실행값, `{}` 요청. 숫자는 소수 일부를 줄였다.)
 
-`checks` 항목: 시나리오 수 ≥ 10 · 확률 합 = 1 · 수요 표본 편향 ≤ 1% · 수요 표본의 예측구간 적중률 (구간이
-있을 때만, 목표 = 2Φ(1.645 / `sigma_scale`) − 1) · 축약 후 기대 순부하 보존 ≤ 1% · 상방/하방 꼬리 보존 ·
-물리 범위. **꼬리 보존 두 항목은 forward selection 이 꼬리를 일부러 남기지 않아 실패할 수 있다**
-(seed 30개 x K 10·15 에서 상방 23/60, 하방 17/60 실패, 2026-11-03). 실패도 그대로 보고한다.
-
-`scenarios` 는 피크 순부하 내림차순이다 (S01 이 가장 빡빡한 날). 각 시나리오의 `scenario_id`·`probability`·`demand_mw`·`solar_mw`·`wind_mw` 를 그대로 `/dispatch/stochastic` 의 `scenarios` 로 넘기면 된다.
+`scenarios` 는 수요가 낮은 쪽부터다 (`D-10` … `D+10`). id 는 `D` + 변화율 (%) 이고, 폭이 정수가 아니면
+`D+2.5` 꼴이다. 각 시나리오의 `scenario_id`·`probability`·`demand_mw`·`solar_mw`·`wind_mw` 를 그대로
+`/dispatch/stochastic` 의 `scenarios` 로 넘기면 된다.
 
 ## POST /api/v1/dispatch/stochastic (dispatch_api `:8002`)
 
@@ -367,9 +359,9 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 |---|---|---|
 | `start` | `null` | 계획 시작 시각 (응답 timestamp 의 기준). `scenarios`·`base` 를 모두 비워 forecast_api 예측을 쓰면 **예측 구간의 시작 시각을 쓰고 이 값은 무시한다**. 그 밖에 `null` 이면 오늘 0시 (KST) |
 | `horizon_h` | `null` | 아직 쓰지 않는다. 계획 길이는 시나리오 배열 길이다 |
-| `scenarios` | `null` | 시나리오 직접 입력. `null` 이면 `/scenarios` 와 같은 생성기로 `n_scenarios` 개를 만든다 (7절 파라메트릭 오차 모델) |
-| `n_scenarios` | `null` → 10 (`scenario_generator.n_scenarios`) | 생성 개수 (`scenarios` 가 `null` 일 때만) |
-| `seed` | `null` → 42 (`scenario_generator.seed`) | 생성 seed. 0 도 그대로 쓴다 |
+| `scenarios` | `null` | 시나리오 직접 입력. `null` 이면 `/scenarios` 와 같은 생성기로 만든다 (7절, 수요만 단계별로 흔듦) |
+| `demand_steps` | `null` → 5 (`scenario_generator.demand_steps`) | 위·아래 단계 수. 시나리오는 2배 (`scenarios` 가 `null` 일 때만) |
+| `demand_step_pct` | `null` → 2.0 (`scenario_generator.demand_step_pct`) | 단계당 수요 변화폭 (%) |
 | `base` | `null` | 생성용 기준 예측 (`ScenarioProfile`). `null` 이면 forecast_api 예측, 실패하면 `base_profile` (`/scenarios` 의 "기준 예측") |
 | `compute_ws` | `false` | `true` 면 WS·EVPI 도 계산. 시나리오 수만큼 더 풀어 느려진다 |
 | `generator_ids` | `null` | 사용할 유닛 id. `null` 이면 `generators.yaml` 전체 |
@@ -385,8 +377,8 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
   "start": null,
   "horizon_h": 24,
   "scenarios": null,
-  "n_scenarios": 10,
-  "seed": 1,
+  "demand_steps": 5,
+  "demand_step_pct": 2.0,
   "base": null,
   "compute_ws": false,
   "generator_ids": null,
@@ -402,7 +394,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 ```json
 "scenarios": [
-  { "scenario_id": "S01", "probability": 0.1,
+  { "scenario_id": "D+02", "probability": 0.1,
     "demand_mw": [61200.0, 59800.0], "solar_mw": [0.0, 0.0], "wind_mw": [1500.0, 1420.0] }
 ]
 ```
@@ -451,7 +443,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
       "reserve_pct": 14.2, "shed_mw": 0.0, "ess_mw": 0.0, "co2_t": 31500.0 }
   ],
   "scenarios": [
-    { "scenario_id": "S01", "probability": 0.1,
+    { "scenario_id": "D-10", "probability": 0.1,
       "cost": { "fuel_won": 1.49e10, "startup_won": 3.1e8, "recourse_won": 2.0e8,
                 "shed_won": 0.0, "total_won": 1.541e10 },
       "shed_mwh": 0.0, "rt_adjust_mwh": 1850.0, "hours": null }
@@ -469,7 +461,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 대시보드 VSS 타일용. dispatch_api 가 켜질 때와 `refresh_hours` 마다 백그라운드로 Two-Stage 를 한 번 풀어 두고,
 이 엔드포인트는 마지막 결과를 바로 돌려준다 (풀이 자체는 1분 안팎). 계산 조건은 `config/stochastic.yaml` 의
-`precompute` 블록이다 (seed 1, 시나리오 10개, 예비력 700MW, 시간 제한 없음, gap 0.1%). 기준 예측은
+`precompute` 블록이다 (예비력 700MW, 시간 제한 없음, gap 0.1%). 시나리오는 `scenario_generator` 기본값 (수요 ±2~10%, 10개). 기준 예측은
 `/scenarios` 와 같이 forecast_api 에서 받고 (실패하면 `base_profile`), 계획 구간은 그 예측 구간이다
 (`result.start`, `result.base_source`). `base_profile` 로 폴백한 결과면 (`base_source: "config"`)
 `retry_interval`(5분)마다 forecast_api 를 다시 불러 보고, 응답이 오면 그때 다시 푼다. 환경변수 `PRECOMPUTE_ENABLED=false` 면 계산하지 않는다.
@@ -480,14 +472,14 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 |---|---|
 | `state` | `pending` 시작 전 · `running` 계산 중 · `done` · `error` · `disabled` |
 | `computed_at` | 마지막으로 성공한 계산 시각 (KST) |
-| `seed`, `n_scenarios`, `reserve_ratio`, `reserve_mw`, `shed_penalty_won_per_mwh`, `time_limit_s`, `mip_gap` | 계산 조건. `time_limit_s` 가 `null` 이면 제한 없음 |
+| `n_scenarios`, `reserve_ratio`, `reserve_mw`, `shed_penalty_won_per_mwh`, `time_limit_s`, `mip_gap` | 계산 조건. `time_limit_s` 가 `null` 이면 제한 없음 |
 | `result` | `StochasticResponse`. 아직 없으면 `null`. 계산 중이거나 실패해도 이전 결과는 남는다 |
 | `error` | 마지막 실패 메시지 |
 
 ```json
 {
   "state": "done", "computed_at": "2026-11-02T21:10:00+09:00",
-  "seed": 1, "n_scenarios": 10, "reserve_ratio": 0.0, "reserve_mw": 700.0,
+  "n_scenarios": 10, "reserve_ratio": 0.0, "reserve_mw": 700.0,
   "shed_penalty_won_per_mwh": 3093000.0,
   "time_limit_s": null, "mip_gap": 0.001,
   "result": { "status": "optimal", "solve_time_s": 34.5, "start": "2026-09-27T01:00:00+09:00",
