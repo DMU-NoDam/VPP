@@ -11,7 +11,7 @@
 | 데이터 수집 (KPX·SMP·기상청·K-water) | 구현 | `services/collector` |
 | 시계열 예측 `POST /api/v1/forecast` | 구현 (LightGBM 서빙, LSTM은 학습·비교만) | `services/forecast_api` |
 | MILP 경제급전 `POST /api/v1/dispatch/milp` | 구현 (Rule-based 비교·ESS·탄소 포함) | `services/dispatch_api` |
-| 시나리오 생성 `POST /api/v1/scenarios` | 구현 (예측 수요 ±2~10%, 10개) | `services/dispatch_api/scenarios.py` |
+| 시나리오 생성 `POST /api/v1/scenarios` | 구현 (v4: 예측구간 x 과거 오차 분포, 10개) | `services/dispatch_api/scenarios.py` |
 | 선택 A: Two-Stage Stochastic + VSS | 구현 | `services/dispatch_api/stochastic.py` |
 | 선택 B: RL 급전 에이전트 | 미구현 | - |
 | 위기 시나리오 시뮬레이터 | 부분 구현 (대시보드가 collector 실측 하루에 3종을 적용해 예비율 표시, 시나리오별 재급전은 없음) | `services/dashboard`, `docs/formulation.md` 10장 |
@@ -119,7 +119,7 @@ docker-compose up --build
 - Pyomo + HiGHS
 - 1단계(Day-ahead): 시나리오와 무관한 발전기 기동/정지 결정
 - 2단계(Real-time): 시나리오별 출력과 부하차단
-- 시나리오: forecast_api Day-ahead 예측의 수요만 ±2·4·6·8·10% 로 흔든 10개 (확률 각 0.1, 태양광·풍력은 예측 그대로, 무작위 없음)
+- 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 과거 37일 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
 - VSS = EEV − RP, `vss_pct` = VSS / EEV × 100
 - 정식화와 측정 기록은 [docs/formulation.md](docs/formulation.md) 7~9장
 
@@ -156,6 +156,7 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 │   ├── generators.yaml       # 발전기 유닛 파라미터
 │   ├── ess.yaml              # ESS 사양·운전 모드
 │   ├── stochastic.yaml       # 시나리오 생성기, Two-Stage, 미리 계산
+│   ├── scenario_v4.json      # 시나리오 v4 확률표 (scripts/build_scenario_v4.py 가 만듦)
 │   └── dashboard.yaml        # 알람·KPI 기준, 목업 값
 ├── data/csv/                 # 수집 데이터 스냅샷
 ├── docs/

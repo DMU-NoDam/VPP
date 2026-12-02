@@ -19,6 +19,14 @@ ModelName = Literal["auto", "lightgbm", "lstm"]
 PiMethod = Literal["conformal", "quantile"]
 
 
+class WeatherPoint(BaseModel):
+    """예측 구간 한 시각의 기상 (예보). 비운 값은 기존처럼 관측값을 쓴다."""
+
+    datetime: datetime
+    temperature_c: float | None = None  # 수요용 전 지점 평균 기온 (℃)
+    irradiance: float | None = None     # 수요용 태양광 지점 평균 일사량 (MJ/m², 1시간 합)
+
+
 class ForecastRequest(BaseModel):
     start_date: str = Field(..., description="과거 데이터 수집 시작일 (YYYY-MM-DD)")
     end_date: str = Field(..., description="과거 데이터 수집 종료일 (YYYY-MM-DD)")
@@ -26,6 +34,11 @@ class ForecastRequest(BaseModel):
     horizon_hours: int = Field(..., ge=24, le=168, description="예측 시간 범위 (24~168)")
     model: ModelName = "auto"
     pi_method: PiMethod = "conformal"
+    weather_override: list[WeatherPoint] | None = Field(
+        None,
+        description="예측 구간 기상 예보 (수요 target 만). 주면 그 시각의 관측값 대신 쓴다. "
+                    "비우면 지금처럼 관측값을 예보 대용으로 쓴다",
+    )
 
 
 class ForecastPoint(BaseModel):
@@ -38,6 +51,8 @@ class ForecastPoint(BaseModel):
 class TargetForecast(BaseModel):
     model_used: str
     pi_method: str
+    # 예측 구간 기상: "forecast" (요청의 weather_override) / "observed" (관측값을 예보 대용)
+    weather_input: Literal["forecast", "observed"] = "observed"
     metrics: dict[str, float]
     points: list[ForecastPoint]
 

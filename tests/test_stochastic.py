@@ -355,6 +355,7 @@ def test_api_stochastic(monkeypatch) -> None:
     assert r.status_code == 200, r.text
     data = r.json()
     assert data["n_scenarios"] == 3 and len(data["scenarios"][0]["hours"]) == 6
+    assert data["scenario_generator"] == "request"
     assert {"rp_won", "eev_won", "vss_pct", "target_met"} <= data["vss"].keys()
 
 
@@ -379,6 +380,8 @@ def test_api_generated_scenarios_use_given_steps(body, expected, result, monkeyp
     )
     assert r.status_code == 200, r.text
     assert seen == [expected]
+    # forecast_api 가 없어 base_profile (m_t 없음) → v4 대신 v3
+    assert r.json()["scenario_generator"] == "v3"
 
 
 def test_api_rejects_ragged_scenarios() -> None:

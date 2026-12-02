@@ -1,0 +1,162 @@
+"""전날 기상 예보 — forecast_api 수요 예측에 넘길 예측 구간 기상 (Day-ahead, formulation.md 7.2).
+
+forecast_api 는 기본으로 예측 시각의 "관측" 기상을 예보 대용으로 쓴다. 계획일 날씨를 미리 아는
+셈이라 오차가 작게 잡힌다. 여기서는 Open-Meteo Previous Runs API 로 그 시각 weather_forecast_lead
+일 전에 나온 예보를 받아 forecast_api 요청의 weather_override 로 넘길 값을 만든다.
+
+    temperature_c = 좌표 있는 지점 예보 기온 평균 + 보정(시간대별)
+                    보정 = 결정 시각 이전 temperature_offset_days 일 관측의
+                           (temperature_stations 평균 - 좌표 있는 지점 평균)   (collector REST)
+    irradiance    = irradiance_stations 예보 일사량 평균 (W/m² → MJ/m², 1시간 합)
+
+forecast_api 의 수요 기온은 13개 지점 평균인데 3곳은 좌표가 없어 예보를 못 받는다. 보정은 관측만
+써서 미래 정보가 없다. 숫자 파라미터는 config/stochastic.yaml 의 forecast 블록에서 읽는다.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+
+from loaders.data_loader import fetch_dataset
+from units import cfg_value, read_stochastic_yaml
+
+# W/m² (1시간 평균) → MJ/m² (1시간 합): x 3600 s / 1e6. 기상청 일사량 단위에 맞춘다
+W_TO_MJ_PER_H = 3600 / 1e6
+# collector weather 의 결측 코드 -99 가 값으로 들어 있는 행이 있다 (기온으로 나올 수 없는 값)
+MIN_VALID_TEMP_C = -50.0
+
+
+class WeatherForecastError(RuntimeError):
+    """예보나 보정용 관측을 받지 못했다."""
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    """config/stochastic.yaml forecast 블록의 예보 항목."""
+
+    url: str
+    lead_days: int
+    timeout_s: float
+    stations: dict[int, tuple[float, float]]  # 지점 → (위도, 경도). 좌표 있는 곳만
+    temperature_stations: tuple[int, ...]
+    irradiance_stations: tuple[int, ...]
+    offset_days: int
+
+
+def load_config(path: Path | None = None) -> WeatherConfig:
+    raw = read_stochastic_yaml(path)["forecast"]
+    stations = {int(k): (float(v[0]), float(v[1]))
+                for k, v in cfg_value(raw["weather_stations"], "deg").items()}
+    irr = tuple(int(s) for s in cfg_value(raw["irradiance_stations"], "-"))
+    missing = [s for s in irr if s not in stations]
+    if missing:
+        raise ValueError(f"일사량 지점 {missing} 의 좌표가 weather_stations 에 없다")
+    return WeatherConfig(
+        url=str(cfg_value(raw["weather_forecast_url"], "-")),
+        lead_days=int(cfg_value(raw["weather_forecast_lead"], "day")),
+        timeout_s=float(cfg_value(raw["weather_forecast_timeout"], "s")),
+        stations=stations,
+        temperature_stations=tuple(int(s) for s in cfg_value(raw["temperature_stations"], "-")),
+        irradiance_stations=irr,
+        offset_days=int(cfg_value(raw["temperature_offset_days"], "day")),
+    )
+
+
+# ── 예보 (Open-Meteo) ─────────────────────────────────────────────────────────
+
+
+def _get_json(url: str, params: dict, timeout_s: float):
+    full = f"{url}?{urllib.parse.urlencode(params)}"
+    try:
+        with urllib.request.urlopen(full, timeout=timeout_s) as resp:  # noqa: S310 (config URL)
+            return json.load(resp)
+    except (OSError, ValueError) as e:
+        raise WeatherForecastError(f"예보 조회 실패: {e}") from e
+
+
+def fetch_forecast(first: datetime, last: datetime, cfg: WeatherConfig) -> pd.DataFrame:
+    """좌표 있는 지점의 lead_days 일 전 예보.
+
+    컬럼 (지점, temperature_c|irradiance), 인덱스 = tz 없는 KST 시각.
+    """
+    temp, rad = (f"{v}_previous_day{cfg.lead_days}"
+                 for v in ("temperature_2m", "shortwave_radiation"))
+    ids = list(cfg.stations)
+    body = _get_json(cfg.url, {
+        "latitude": ",".join(str(cfg.stations[s][0]) for s in ids),
+        "longitude": ",".join(str(cfg.stations[s][1]) for s in ids),
+        "hourly": f"{temp},{rad}",
+        "start_date": first.date().isoformat(), "end_date": last.date().isoformat(),
+        "timezone": "Asia/Seoul",
+    }, cfg.timeout_s)
+    locations = body if isinstance(body, list) else [body]  # 지점이 하나면 객체 하나
+    if len(locations) != len(ids):
+        raise WeatherForecastError(f"예보 지점 수가 다르다: {len(locations)} != {len(ids)}")
+    frames = {}
+    for sid, loc in zip(ids, locations):
+        hourly = loc["hourly"]
+        index = pd.to_datetime(hourly["time"])
+        frames[(sid, "temperature_c")] = pd.Series(hourly[temp], index=index, dtype=float)
+        radiation = pd.Series(hourly[rad], index=index, dtype=float)
+        frames[(sid, "irradiance")] = radiation * W_TO_MJ_PER_H
+    return pd.DataFrame(frames)
+
+
+# ── 보정 (관측, collector) ────────────────────────────────────────────────────
+
+
+def temperature_offset(decision: datetime, cfg: WeatherConfig) -> pd.Series:
+    """시간대(0~23)별 (전 지점 평균 - 좌표 있는 지점 평균) 기온. 결정 시각 이전 관측만 쓴다."""
+    start = decision - timedelta(days=cfg.offset_days)
+    url = os.getenv("COLLECTOR_URL", "http://collector:8000")
+    try:
+        rows = fetch_dataset(url, "weather", start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                             end=(decision - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception as e:  # 연결 실패·HTTP 오류·응답 형식
+        raise WeatherForecastError(f"보정용 관측 조회 실패: {e}") from e
+    df = pd.DataFrame(rows)
+    if df.empty:
+        raise WeatherForecastError("보정용 관측이 없다")
+    df["observed_at"] = pd.to_datetime(df["observed_at"])
+    df["station_id"] = df["station_id"].astype(int)
+    df["temperature_c"] = pd.to_numeric(df["temperature_c"], errors="coerce")
+    df = df[df["temperature_c"] > MIN_VALID_TEMP_C]
+    wide = df.pivot_table(index="observed_at", columns="station_id", values="temperature_c")
+    full = wide.reindex(columns=list(cfg.temperature_stations)).mean(axis=1)
+    known = wide.reindex(columns=[s for s in cfg.temperature_stations if s in cfg.stations])
+    diff = (full - known.mean(axis=1)).dropna()
+    offset = diff.groupby(diff.index.hour).mean().reindex(range(24))
+    if offset.isna().any():
+        raise WeatherForecastError(f"보정값이 없는 시간대: {list(offset[offset.isna()].index)}")
+    return offset
+
+
+# ── 진입점 ───────────────────────────────────────────────────────────────────
+
+
+def weather_override(times: list[datetime], decision: datetime,
+                     cfg: WeatherConfig | None = None) -> list[dict]:
+    """forecast_api weather_override (수요용 temperature_c·irradiance). times = tz 있는 KST 시각."""
+    cfg = cfg or load_config()
+    naive = [t.replace(tzinfo=None) for t in times]
+    forecast = fetch_forecast(naive[0], naive[-1], cfg).reindex(pd.DatetimeIndex(naive))
+    temp_ids = [s for s in cfg.temperature_stations if s in cfg.stations]
+    temp = forecast[[(s, "temperature_c") for s in temp_ids]].mean(axis=1, skipna=False)
+    irr = forecast[[(s, "irradiance") for s in cfg.irradiance_stations]].mean(axis=1, skipna=False)
+    if temp.isna().any() or irr.isna().any():
+        raise WeatherForecastError("예보에 빈 시각이 있다 (보관 기간 밖이거나 아직 없는 예보)")
+    offset = temperature_offset(decision.replace(tzinfo=None), cfg)
+    temp = temp + offset.reindex(temp.index.hour).to_numpy()
+    return [
+        {"datetime": t.isoformat(), "temperature_c": round(float(c), 2),
+         "irradiance": round(max(float(r), 0.0), 4)}
+        for t, c, r in zip(times, temp, irr)
+    ]

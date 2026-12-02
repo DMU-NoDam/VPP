@@ -5,9 +5,11 @@ API 기본값 그대로 두고, 쓸 발전원 조합과 시나리오만 바꾼�
 Two-Stage 탭(services/dashboard/page_stochastic_test.py)이 그대로 읽는다.
 
 시나리오 (무작위 없음, 10개)
-    API 와 같은 생성기(dispatch_api/scenarios.py, formulation.md 7절)를 쓴다. 계획일의 forecast_api
+    API 생성기(dispatch_api/scenarios.py, formulation.md 7절)의 v3 를 쓴다. 계획일의 forecast_api
     Day-ahead 예측을 받아 수요만 ±2·4·6·8·10% 로 흔들고 (확률 각 0.1, 단계 수·폭은
     config/stochastic.yaml 의 scenario_generator), 태양광·풍력은 예측 그대로 둔다.
+    services/dashboard/vss_mix.json 과 대시보드(vss_mix.py 의 "D+06" id 해석)가 v3 기준이라
+    API 기본값(v4)과 따로 v3 로 고정한다.
 
 발전원 조합
     원자력 / 석탄(유연탄 + 무연탄) / LNG / 수력 의 공집합 뺀 15개. 첫 번째(전체)가 기준이다.
@@ -67,8 +69,8 @@ MIP_GAP = 1e-4
 
 
 def demand_scenarios(base: ScenarioProfile) -> list[Scenario]:
-    """API 생성기의 기본 시나리오 (수요만 흔든 10개, 낮은 쪽부터)."""
-    return list(scenarios.generate(ScenarioRequest(base=base)).scenarios)
+    """API 생성기 v3 시나리오 (수요만 ±단계로 흔든 10개, 낮은 쪽부터)."""
+    return list(scenarios.generate(ScenarioRequest(generator="v3", base=base)).scenarios)
 
 
 # ── 발전원 조합 ──────────────────────────────────────────────────────────────

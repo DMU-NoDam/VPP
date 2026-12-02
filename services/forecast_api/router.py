@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pandas as pd
 from fastapi import APIRouter, HTTPException
 
 from forecast_engine import ModelLoadError, run_forecast
@@ -19,9 +20,18 @@ TARGETS = ("demand", "solar", "wind")
 @router.post("/forecast", response_model=ForecastResponse)
 def forecast(req: ForecastRequest) -> ForecastResponse:
     targets = TARGETS if req.target == "all" else (req.target,)
+    override = None
+    if req.weather_override:
+        override = pd.DataFrame([p.model_dump() for p in req.weather_override])
+        # forecast_engine 은 tz 없는 한국 시각으로 다룬다
+        override["datetime"] = pd.to_datetime(override["datetime"]).map(
+            lambda t: t.tz_convert("Asia/Seoul").tz_localize(None) if t.tzinfo else t)
+        override = override.set_index("datetime")
 
     forecasts = {}
     for target in targets:
+        # 수요만: 태양광의 "irradiance" 는 이름은 같지만 지점별 컬럼과 같이 쓰는 다른 입력이다
+        use = override if target == "demand" else None
         try:
             forecasts[target] = run_forecast(
                 target=target,
@@ -30,7 +40,9 @@ def forecast(req: ForecastRequest) -> ForecastResponse:
                 horizon_hours=req.horizon_hours,
                 model_name=req.model,
                 pi_method=req.pi_method,
+                weather_override=use,
             )
+            forecasts[target]["weather_input"] = "observed" if use is None else "forecast"
         except (FileNotFoundError, ModelLoadError) as e:
             raise HTTPException(
                 status_code=500,

@@ -27,6 +27,7 @@ class ForecastResponse(BaseModel):
 # --- 급전 공통 (초안: /dispatch/milp 와 같이 쓰려는 조각, C 와 맞춰야 함) ------------
 
 SolveStatus = Literal["optimal", "feasible", "infeasible", "time_limit", "error"]
+ScenarioGenerator = Literal["v3", "v4"]  # 시나리오 생성기 (docs/formulation.md 7절)
 
 
 class SolverOptions(BaseModel):
@@ -102,12 +103,16 @@ class ScenarioProfile(BaseModel):
     issued_at: datetime | None = None  # 예측에 쓴 데이터의 마지막 시각 (Day-ahead 결정 시점)
     # "forecast_api" / "config" (base_profile) / None (요청이 준 값)
     source: str | None = None
+    # 예측 구간 기상: "forecast" (전날 예보) / "observed" (관측값을 예보 대용 — 오차가 작게 잡힌다)
+    weather_input: str | None = None
 
 
 class ScenarioRequest(BaseModel):
     """None 인 필드는 dispatch_api 가 config/stochastic.yaml 의 scenario_generator 값으로 채운다."""
 
-    # 수요를 ±demand_step_pct x k (k = 1..demand_steps) 로 흔든다 → 시나리오 2 x demand_steps 개
+    # v4: 예측 + u x 90% 구간 반폭, 확률은 과거 오차 분포 / v3: 수요 ±단계, 균등 확률
+    generator: ScenarioGenerator | None = None
+    # v3 만: 수요를 ±demand_step_pct x k (k = 1..demand_steps) 로 흔든다 → 2 x demand_steps 개
     demand_steps: int | None = Field(None, ge=1, le=25)
     demand_step_pct: float | None = Field(None, gt=0, lt=100)
     # None 이면 forecast_api 예측, 실패하면 config 의 base_profile
@@ -128,6 +133,8 @@ class ScenarioCheck(CheckItem):
 
 class ScenarioSetResponse(BaseModel):
     horizon_h: int
+    generator: ScenarioGenerator      # 실제로 쓴 생성기 (v4 를 요청해도 폴백하면 v3)
+    generator_note: str | None = None  # 폴백했으면 그 이유
     base: ScenarioProfile
     scenarios: list[ScenarioDetail]   # 수요가 낮은 쪽부터
     checks: list[ScenarioCheck]
@@ -135,7 +142,7 @@ class ScenarioSetResponse(BaseModel):
 
 class StochasticRequest(BaseModel):
     """None 인 숫자 필드는 dispatch_api 가 config/stochastic.yaml 값으로 채운다
-    (demand_steps·demand_step_pct 는 scenario_generator, 나머지는 request_defaults)."""
+    (generator·demand_steps·demand_step_pct 는 scenario_generator, 나머지는 request_defaults)."""
 
     # 계획 시작 시각. dispatch_api 가 forecast_api 예측으로 시나리오를 만들면 예측 구간의
     # 시작 시각을 쓰고 이 값은 무시한다. 그 밖에 None 이면 오늘 0시 (KST).
@@ -143,6 +150,7 @@ class StochasticRequest(BaseModel):
     horizon_h: int | None = None  # 아직 쓰지 않는다. 시나리오 배열 길이가 계획 길이다
     # scenarios 를 직접 주거나, 비우면 dispatch_api 가 예측 수요를 단계별로 흔들어 만든다.
     scenarios: list[Scenario] | None = None
+    generator: ScenarioGenerator | None = None
     demand_steps: int | None = Field(None, ge=1, le=25)
     demand_step_pct: float | None = Field(None, gt=0, lt=100)
     # 시나리오 생성용 기준 예측. None 이면 forecast_api, 실패하면 config 의 base_profile
@@ -195,6 +203,8 @@ class StochasticResponse(BaseModel):
     # 시나리오의 기준 예측 출처: "forecast_api" / "config" (base_profile) /
     # "request" (요청이 scenarios 나 base 를 줌)
     base_source: str | None = None
+    # 시나리오 생성기: "v4" / "v3" (v4 를 못 써 폴백했을 때도) / "request" (요청이 scenarios 를 줌)
+    scenario_generator: str | None = None
 
 
 class StochasticLatest(BaseModel):

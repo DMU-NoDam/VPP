@@ -314,6 +314,19 @@ def test_future_exog_beyond_data_uses_profile(raw):
     assert exog[features.feature_columns("wind")].isna().sum().sum() == 0
 
 
+def test_future_exog_uses_weather_override(raw):
+    """요청이 준 예보가 있는 시각·컬럼만 관측값 대신 예보를 쓴다."""
+    hist = raw["demand"].iloc[:-24]
+    plain = forecast_engine._future_exog("demand", hist, 24)
+    times = plain["datetime"].iloc[:6]
+    override = pd.DataFrame({"temperature_c": 30.0}, index=pd.DatetimeIndex(times))
+    exog = forecast_engine._future_exog("demand", hist, 24, override)
+    assert (exog["temperature_c"].iloc[:6] == 30.0).all()
+    assert exog["temperature_c"].iloc[6:].tolist() == plain["temperature_c"].iloc[6:].tolist()
+    assert exog["irradiance"].tolist() == plain["irradiance"].tolist()  # 안 준 컬럼은 그대로
+    assert (exog["cdh"].iloc[:6] == 6.0).all()  # 파생 피처도 예보로 계산된다 (30 - 24)
+
+
 def test_backtest_shapes(raw, boosters):
     origins = list(pd.date_range("2026-01-20", periods=3, freq="D"))
     bt = forecast_engine.backtest("wind", boosters["wind"], raw["wind"], origins, 24)
@@ -411,6 +424,20 @@ def test_api_forecast_all(client):
     data = r.json()
     assert data["result_code"] == "00" and set(data["forecasts"]) == {"demand", "solar", "wind"}
     assert len(data["forecasts"]["demand"]["points"]) == 24
+
+
+def test_api_weather_override_changes_demand_only(client):
+    base = client.post("/api/v1/forecast", json=_body()).json()["forecasts"]
+    times = [p["datetime"] for p in base["demand"]["points"]]
+    hot = [{"datetime": t, "temperature_c": 40.0, "irradiance": 0.0} for t in times]
+    got = client.post("/api/v1/forecast", json=_body(weather_override=hot)).json()["forecasts"]
+    changed = [p["predicted"] for p in got["demand"]["points"]]
+    assert changed != [p["predicted"] for p in base["demand"]["points"]]
+    # 태양광·풍력에는 적용하지 않는다 (태양광 "irradiance" 는 같은 이름의 다른 입력)
+    for t in ("solar", "wind"):
+        assert got[t]["points"] == base[t]["points"] and got[t]["weather_input"] == "observed"
+    assert got["demand"]["weather_input"] == "forecast"
+    assert base["demand"]["weather_input"] == "observed"
 
 
 def test_api_errors(client, saved_dir):
