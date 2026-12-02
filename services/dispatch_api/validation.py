@@ -104,7 +104,7 @@ def check_reserve(
     required_ratio = 1.0 + result.reserve_margin_ratio
     for t in range(result.horizon_h):
         required = required_ratio * result.generator_load_mw(t)
-        available = result.available_capacity_mw(t)
+        available = result.available_capacity_mw(t) + result.ess_reserve_mw(t)
         if available < required - tol_mw:
             out.append(Violation(
                 "reserve",

@@ -266,10 +266,21 @@ def build_model(
     # 즉시 쓸 수 없으므로 제외한다. 부하차단을 쓰면 차단 후 실제 공급한 수요를
     # 기준으로 예비율을 요구한다 (위기 시나리오에서 "차단하고 나면 안정"을 판정).
     # ESS 가 있으면 분모는 발전기가 담당하는 부하(수요 - 차단 + 충전 - 방전)다.
-    # ESS 의 남은 방전 여력을 예비력으로 셀지는 [미정] 이라 세지 않는다 (보수적).
+    # [팀 설정 2026-12-02] ESS 의 남은 방전 여력을 예비력으로 센다. r_ess 는 두 상한을 넘지 못한다.
+    #   출력 여유: 방전 상한 - 방전 + 충전 (양수를 멈추는 것도 여유)
+    #   에너지:    (soc - soc_min) x eta_dis  (1시간 동안 실제로 낼 수 있는 양)
+    r_ess: dict[int, pulp.LpVariable] = {}
     for t in hours:
+        reserve_from_ess = 0
+        if charge is not None and discharge is not None and soc is not None and ess is not None:
+            r_ess[t] = pulp.LpVariable(f"r_ess_{t}", lowBound=0)
+            problem += (r_ess[t] <= ess.power_discharge_mw - discharge[t] + charge[t],
+                        f"r_ess_power_{t}")
+            problem += (r_ess[t] <= (soc[t] - ess.soc_min_mwh) * ess.eta_discharge,
+                        f"r_ess_energy_{t}")
+            reserve_from_ess = r_ess[t]
         problem += (
-            pulp.lpSum(p_max_eff[g.id] * u[g.id][t] for g in gens)
+            pulp.lpSum(p_max_eff[g.id] * u[g.id][t] for g in gens) + reserve_from_ess
             >= (1 + reserve_ratio) * (demand[t] - shed[t] - ess_net(t)),
             f"reserve_{t}",
         )
