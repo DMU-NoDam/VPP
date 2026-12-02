@@ -881,8 +881,14 @@ def test_vss_mix_comparison_and_extremes() -> None:
     assert list(frame["상태"]) == ["정상", "정상", "정상", "공급 부족"]
     assert frame.loc[1, "기준 대비(%p)"] == pytest.approx(3.0)
     assert frame.loc[2, "비용 차이(억원)"] == pytest.approx(200.0)
-    up, down = mix.extremes(frame)
-    assert up["조합"] == "원자력 + LNG" and down["조합"] == "석탄 + LNG"  # 공급 부족은 빠진다
+    high, low = mix.extremes(frame)
+    # 공급 정상 조합 중 VSS 절댓값 최고·최저. 공급 부족(수력, 90%)은 빠진다
+    assert high["조합"] == "원자력 + LNG" and low["조합"] == "석탄 + LNG"
+    # 기준(전체 켬)도 후보다: 기준이 가장 높으면 기준이 최고
+    data = _mix_data()
+    data["rows"][0]["vss_pct"] = 9.0
+    high, low = mix.extremes(mix.comparison_frame(data))
+    assert high["조합"] == "원자력 + 석탄 + LNG + 수력" and low["조합"] == "석탄 + LNG"
 
 
 def _two_stage_page_script() -> None:
@@ -1824,6 +1830,17 @@ def test_two_stage_scene_has_no_fog() -> None:
     # Two-Stage 3D 에 안개를 두지 않는다 — 멀리 있는 단지가 뿌옇게 가린다 (2026-11-30 사용자 요청)
     html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
     assert "THREE.Fog" not in html and "scene.fog" not in html
+
+
+def test_two_stage_summary_ranks_by_vss_among_normal_combos() -> None:
+    """3D 화면 결과 요약: 공급 정상 조합 중 VSS 가 가장 높은·낮은 조합.
+
+    기준(전체 켬)도 후보이고, 기준 대비 순위가 아니다.
+    """
+    html = (DASHBOARD_DIR / "scene3d.html").read_text(encoding="utf-8")
+    assert "VSS 가장 높은 조합" in html and "VSS 가장 낮은 조합" in html
+    assert "가장 많이 오른 조합" not in html and "가장 적게 내린 조합" not in html
+    assert 'c.key !== VM.baseline && c.delta' not in html  # 기준을 후보에서 빼지 않는다
 
 
 def test_two_stage_slider_label_has_fixed_width() -> None:

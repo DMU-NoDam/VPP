@@ -229,10 +229,13 @@ def comparison_frame(data: dict) -> pd.DataFrame:
 
 
 def extremes(frame: pd.DataFrame) -> tuple[pd.Series | None, pd.Series | None]:
-    """(VSS 가 가장 많이 오른 조합, 가장 많이 내린 조합) — 정상 조합 중, 기준 제외."""
-    ok = frame[(frame["상태"] == "정상") & (frame["조합"] != " + ".join(GROUP_ORDER))]
-    ok = ok.dropna(subset=["기준 대비(%p)"])
+    """(VSS 가 가장 높은 조합, 가장 낮은 조합) — 공급이 정상인 조합 중 (기준 포함).
+
+    공급 부족 조합은 VSS 가 정전 비용에서 나와 비교 의미가 없어 뺀다.
+    정상 조합이 하나면 둘 다 그 조합.
+    """
+    ok = frame[frame["상태"] == "정상"].dropna(subset=["VSS(%)"])
     if ok.empty:
         return None, None
-    ok = ok.sort_values("기준 대비(%p)", ascending=False)
+    ok = ok.sort_values("VSS(%)", ascending=False)
     return ok.iloc[0], ok.iloc[-1]

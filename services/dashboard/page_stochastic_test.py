@@ -53,15 +53,20 @@ def scene_html(payload: dict) -> str:
 def render_comparison(data: dict) -> None:
     """15 조합 비교표 (펼쳐 둔다)."""
     frame = mix.comparison_frame(data)
-    up, down = mix.extremes(frame)
+    high, low = mix.extremes(frame)
+    base_key = " + ".join(mix.GROUP_ORDER)
+
+    def vs_base(r) -> str:
+        return "기준" if r["조합"] == base_key else f"기준 대비 {r['기준 대비(%p)']:+.1f}%p"
+
     with st.expander("발전원 조합 15개 비교표", icon=":material/table_chart:", expanded=True):
-        if up is not None:
-            col = "기준 대비(%p)"
-            first = ("VSS 가 **가장 많이 오른** 조합" if up[col] > 0
-                     else "전체 켬보다 VSS 가 오른 조합은 없다. **가장 적게 내린** 조합")
+        if high is not None:
             st.markdown(
-                f"- {first}: **{up['조합']}** ({up[col]:+.1f}%p)\n"
-                f"- VSS 가 **가장 많이 내린** 조합: **{down['조합']}** ({down[col]:+.1f}%p)"
+                "공급이 정상인 조합 중\n"
+                f"- VSS **가장 높은** 조합: **{high['조합']}** "
+                f"({high['VSS(%)']:.2f}%, {vs_base(high)})\n"
+                f"- VSS **가장 낮은** 조합: **{low['조합']}** "
+                f"({low['VSS(%)']:.2f}%, {vs_base(low)})"
             )
         st.dataframe(
             frame, hide_index=True,
