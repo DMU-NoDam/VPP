@@ -48,6 +48,8 @@ HOUR = timedelta(hours=1)
 # cached_latest_base 용: {요청 시각(시 단위): 기준 예측}. 항목은 최대 1개
 _CACHE: dict[datetime, ScenarioProfile] = {}
 _CACHE_LOCK: threading.Lock = threading.Lock()
+# {계획일 시작 시각: 그 계획일의 첫 기준 예측}. 항목은 최대 1개 (Day-ahead 결정은 계획일마다 한 번)
+_PLAN_DAY: dict[datetime, ScenarioProfile] = {}
 
 
 class ForecastUnavailableError(RuntimeError):
@@ -280,11 +282,21 @@ def cached_latest_base(now: datetime | None = None) -> ScenarioProfile:
     결정 시각이 시 단위로만 바뀌므로 같은 시간 안의 호출은 결과가 같다. 대시보드는 MILP 를
     ESS 모드별로 여러 번 부르고 VSS 미리 계산도 같은 예측을 쓰므로, forecast_api 를 매번
     두 번씩 부르지 않도록 한 번 받은 예측을 같이 쓴다. 락으로 동시 호출을 한 번으로 묶는다.
+
+    같은 계획일이면 그 계획일의 첫 기준 예측을 계속 쓴다. 결정 시점 이전 데이터가 늦게 들어오거나
+    고쳐지면 같은 "11시까지 데이터" 라도 예측이 달라져, 1시간마다 다시 푸는 VSS 타일과 계획일마다
+    한 번 푸는 Two-Stage 탭·MILP 가 서로 다른 숫자를 보였다 (12/4 계획: 11.83% vs 11.32%).
+    서버를 다시 띄우면 그때 받은 예측이 새 첫 예측이 된다.
     """
     key = (now or datetime.now(KST)).astimezone(KST).replace(minute=0, second=0, microsecond=0)
     with _CACHE_LOCK:
         if key not in _CACHE:
             profile = latest_base(key)
+            if profile.start in _PLAN_DAY:
+                profile = _PLAN_DAY[profile.start]
+            else:
+                _PLAN_DAY.clear()  # 지난 계획일은 다시 쓰지 않는다
+                _PLAN_DAY[profile.start] = profile
             _CACHE.clear()  # 지난 시간 예측은 다시 쓰지 않는다
             _CACHE[key] = profile
         return _CACHE[key]

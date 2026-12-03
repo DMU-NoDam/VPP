@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from shared.schemas import ScenarioProfile
+
 DISPATCH_DIR = Path(__file__).resolve().parents[1] / "services" / "dispatch_api"
 
 
@@ -253,3 +255,25 @@ def test_realtime_base_falls_back_to_common_basis(monkeypatch) -> None:
     base = fc.latest_base(datetime(2026, 12, 3, 14, tzinfo=fc.KST), cfg)
     assert base.start == datetime(2026, 11, 5, 0, tzinfo=fc.KST)  # 태양광·풍력 데이터 끝 기준
     assert base.renewable_model == "lstm"
+
+
+def test_cached_latest_base_keeps_first_forecast_per_plan_day(monkeypatch) -> None:
+    """Day-ahead 결정은 계획일마다 한 번.
+
+    같은 계획일이면 늦게 들어온 데이터로 예측이 바뀌어도 처음 기준 예측을 그대로 쓴다
+    (MILP·VSS 타일·Two-Stage 탭이 같은 숫자를 보게).
+    """
+    def profile(day: int, demand: float) -> ScenarioProfile:
+        return ScenarioProfile(demand_mw=[demand] * 24, solar_mw=[0.0] * 24, wind_mw=[0.0] * 24,
+                               start=datetime(2026, 12, day, tzinfo=fc.KST),
+                               source="forecast_api")
+
+    answers = iter([profile(4, 100.0), profile(4, 120.0), profile(5, 130.0)])
+    monkeypatch.setattr(fc, "latest_base", lambda now: next(answers))
+    monkeypatch.setattr(fc, "_CACHE", {})
+    monkeypatch.setattr(fc, "_PLAN_DAY", {})
+    at = datetime(2026, 12, 3, 11, 30, tzinfo=fc.KST)
+    assert fc.cached_latest_base(at).demand_mw[0] == 100.0
+    assert fc.cached_latest_base(at + timedelta(hours=1)).demand_mw[0] == 100.0  # 같은 계획일
+    nxt = fc.cached_latest_base(at + timedelta(days=1))
+    assert nxt.demand_mw[0] == 130.0 and nxt.start.day == 5  # 계획일이 바뀌면 새 예측
