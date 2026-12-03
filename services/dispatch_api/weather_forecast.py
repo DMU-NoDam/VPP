@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -49,6 +50,8 @@ class WeatherConfig:
     temperature_stations: tuple[int, ...]
     irradiance_stations: tuple[int, ...]
     offset_days: int
+    retries: int          # 예보 조회 시도 횟수 (시간 초과·연결 오류면 다시 시도)
+    retry_wait_s: float   # 다시 시도하기 전 대기
 
 
 def load_config(path: Path | None = None) -> WeatherConfig:
@@ -67,19 +70,25 @@ def load_config(path: Path | None = None) -> WeatherConfig:
         temperature_stations=tuple(int(s) for s in cfg_value(raw["temperature_stations"], "-")),
         irradiance_stations=irr,
         offset_days=int(cfg_value(raw["temperature_offset_days"], "day")),
+        retries=int(cfg_value(raw["weather_forecast_retries"], "count")),
+        retry_wait_s=float(cfg_value(raw["weather_forecast_retry_wait"], "s")),
     )
 
 
 # ── 예보 (Open-Meteo) ─────────────────────────────────────────────────────────
 
 
-def _get_json(url: str, params: dict, timeout_s: float):
+def _get_json(url: str, params: dict, cfg: WeatherConfig):
+    """GET → JSON. 시간 초과·연결 오류면 cfg.retries 번까지 다시 시도한다."""
     full = f"{url}?{urllib.parse.urlencode(params)}"
-    try:
-        with urllib.request.urlopen(full, timeout=timeout_s) as resp:  # noqa: S310 (config URL)
-            return json.load(resp)
-    except (OSError, ValueError) as e:
-        raise WeatherForecastError(f"예보 조회 실패: {e}") from e
+    for attempt in range(1, cfg.retries + 1):
+        try:
+            with urllib.request.urlopen(full, timeout=cfg.timeout_s) as resp:  # noqa: S310
+                return json.load(resp)
+        except (OSError, ValueError) as e:
+            if attempt == cfg.retries:
+                raise WeatherForecastError(f"예보 조회 실패 ({cfg.retries}번 시도): {e}") from e
+            time.sleep(cfg.retry_wait_s)
 
 
 def fetch_forecast(first: datetime, last: datetime, cfg: WeatherConfig) -> pd.DataFrame:
@@ -96,7 +105,7 @@ def fetch_forecast(first: datetime, last: datetime, cfg: WeatherConfig) -> pd.Da
         "hourly": f"{temp},{rad}",
         "start_date": first.date().isoformat(), "end_date": last.date().isoformat(),
         "timezone": "Asia/Seoul",
-    }, cfg.timeout_s)
+    }, cfg)
     locations = body if isinstance(body, list) else [body]  # 지점이 하나면 객체 하나
     if len(locations) != len(ids):
         raise WeatherForecastError(f"예보 지점 수가 다르다: {len(locations)} != {len(ids)}")

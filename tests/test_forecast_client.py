@@ -171,3 +171,14 @@ def test_forecast_weather_falls_back_to_observed(monkeypatch, honor) -> None:
                           replace(CFG, weather_input="forecast"))
     assert base.weather_input == "observed"
     assert "weather_override" not in seen[-1]
+
+
+def test_fetch_passes_model_asof(monkeypatch) -> None:
+    """백테스트 모델(model_asof)을 지정하면 요청에 싣는다. 안 주면 싣지 않는다 (서빙 모델)."""
+    seen = []
+    ends = {t: datetime(2026, 11, 2, 11) for t in fc.TARGETS}
+    monkeypatch.setattr(fc, "_post", fake_forecast_api(ends, seen))
+    end = datetime(2026, 11, 2, 11, tzinfo=fc.KST)
+    fc.fetch(end, CFG, targets=("demand",), model_asof="2026-11")
+    fc.fetch(end, CFG, targets=("demand",))
+    assert seen[0]["model_asof"] == "2026-11" and "model_asof" not in seen[1]

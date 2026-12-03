@@ -65,14 +65,20 @@ def _load_model(target: str, model_name: str = "lightgbm") -> tuple[lgb.Booster,
     return lgb.Booster(model_file=str(lgbm_path)), "lightgbm"
 
 
-def _load_lstm(target: str):
+def _load_lstm(target: str, asof: str | None = None):
     """LSTM 모델 + 정규화 통계 + 평가 결과(PI margin, test 성적)를 읽는다.
 
+    asof("YYYY-MM")를 주면 서빙 모델 대신 그 달의 백테스트 모델
+    (saved/backtest/, models/backtest_lstm.py).
     반환: (train_lstm 모듈, 모델, 정규화 통계, 평가 dict)
     - 파일 없음 → FileNotFoundError / torch 미설치 → NotImplementedError / 손상 → ModelLoadError
     """
-    pt_path = SAVED_DIR / f"{target}_lstm.pt"
-    eval_path = SAVED_DIR / f"{target}_lstm_eval.json"
+    if asof is None:
+        pt_path = SAVED_DIR / f"{target}_lstm.pt"
+        eval_path = SAVED_DIR / f"{target}_lstm_eval.json"
+    else:
+        pt_path = SAVED_DIR / "backtest" / f"{target}_lstm_{asof}.pt"
+        eval_path = SAVED_DIR / "backtest" / f"{target}_lstm_{asof}_eval.json"
     if not pt_path.exists() or not eval_path.exists():
         raise FileNotFoundError(f"{pt_path.name} / {eval_path.name} 없음 — "
                                 "models/train_lstm.py 먼저 실행 필요")
@@ -256,11 +262,13 @@ def interval(pi_info: dict, preds: np.ndarray,
 def run_forecast(target: str, start_date: str, end_date: str,
                   horizon_hours: int, model_name: str = "auto",
                   pi_method: str = "conformal",
-                  weather_override: pd.DataFrame | None = None) -> dict:
+                  weather_override: pd.DataFrame | None = None,
+                  model_asof: str | None = None) -> dict:
     """단일 target에 대한 예측 + PI + metrics를 전부 만들어서 반환.
 
     model_name: "auto"면 SERVING_MODEL(target별 더 정확한 모델), "lightgbm"/"lstm"이면 그 모델.
                 auto인데 LSTM을 쓸 수 없으면(파일·torch 없음) LightGBM으로 대체한다.
+    model_asof: "YYYY-MM" 이면 그 달의 백테스트 LSTM (수요만, 대체 없이 없으면 FileNotFoundError).
     weather_override: 예측 구간 기상 예보 (index = tz 없는 한국 시각,
                       컬럼 = weather_columns 일부).
                       주면 그 시각의 관측값 대신 쓴다.
@@ -276,13 +284,15 @@ def run_forecast(target: str, start_date: str, end_date: str,
 
     raw = get_mock_data(target, start=start_date, end=end_date)
     choice = SERVING_MODEL[target] if model_name == "auto" else model_name
+    if model_asof is not None:
+        choice = "lstm"  # 백테스트 모델은 LSTM 만 만든다
 
     lstm = None
     if choice == "lstm":
         try:
-            lstm = _load_lstm(target)
+            lstm = _load_lstm(target, model_asof)
         except (FileNotFoundError, NotImplementedError, ModelLoadError) as e:
-            if model_name != "auto":
+            if model_name != "auto" or model_asof is not None:
                 raise
             print(f"[forecast_engine] {target}: LSTM 사용 불가({e}) → LightGBM으로 대체")
 
@@ -290,7 +300,7 @@ def run_forecast(target: str, start_date: str, end_date: str,
         train_lstm, lstm_model, stats, evaluation = lstm
         forecast_df = _lstm_forecast(target, train_lstm, lstm_model, stats, raw, horizon_hours,
                                      weather_override)
-        model_used = "lstm"
+        model_used = "lstm" if model_asof is None else f"lstm@{model_asof}"
         model = None
         pi_info = {k: evaluation[k] for k in ("margins", "horizon_scale", "hour_scale", "q",
                                               "test_metrics") if k in evaluation}

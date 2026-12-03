@@ -34,6 +34,12 @@ class ForecastRequest(BaseModel):
     horizon_hours: int = Field(..., ge=24, le=168, description="예측 시간 범위 (24~168)")
     model: ModelName = "auto"
     pi_method: PiMethod = "conformal"
+    model_asof: str | None = Field(
+        None, pattern=r"^\d{4}-\d{2}$",
+        description="YYYY-MM 이면 그 달의 수요 백테스트 LSTM (models/backtest_lstm.py) 으로 "
+                    "예측한다. "
+                    "target 은 demand 만. 서빙 모델 성능 평가가 아니라 과거 Day-ahead 오차 측정용",
+    )
     weather_override: list[WeatherPoint] | None = Field(
         None,
         description="예측 구간 기상 예보 (수요 target 만). 주면 그 시각의 관측값 대신 쓴다. "

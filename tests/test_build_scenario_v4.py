@@ -42,6 +42,18 @@ def test_make_bins_stops_on_empty_bin() -> None:
         v4.make_bins({"d1": -0.1, "d2": 0.1, "d3": 0.5}, [0.0, 0.2, 0.4])
 
 
+def test_model_asof_by_config() -> None:
+    """확률표용 예측 모델: backtest_monthly 면 그 날이 속한 달의 백테스트 모델,
+    serving 이면 서빙 모델."""
+    from datetime import date
+
+    assert v4.model_asof(date(2026, 3, 1), "backtest_monthly") == "2026-03"
+    assert v4.model_asof(date(2026, 3, 31), "backtest_monthly") == "2026-03"
+    assert v4.model_asof(date(2026, 3, 1), "serving") is None
+    with pytest.raises(ValueError):
+        v4.model_asof(date(2026, 3, 1), "other")
+
+
 def test_saved_table_matches_config() -> None:
     """저장된 표가 지금 config 의 경계·기간으로 만든 것인지 (config 만 바꾸고 다시 안 만든 경우)."""
     import sys
@@ -55,6 +67,7 @@ def test_saved_table_matches_config() -> None:
     assert table["period"] == cfg_value(raw["v4_period"], "date")
     weather = cfg_value(read_stochastic_yaml()["forecast"]["weather_input"], "-")
     assert table["weather_input"] == weather  # 기상 조건을 바꾸고 표를 다시 안 만든 경우
+    assert table["forecast_model"] == cfg_value(raw["v4_forecast_model"], "-")
     assert len(table["bins"]) == len(table["bin_edges"]) + 1
     assert sum(b["n_days"] for b in table["bins"]) == table["n_days"] == len(table["days"])
     assert sum(b["probability"] for b in table["bins"]) == pytest.approx(1.0)

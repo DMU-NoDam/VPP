@@ -491,3 +491,57 @@ def test_lstm_train_and_serve(tmp_path, monkeypatch):
     res = forecast_engine.run_forecast("demand", START, end, 48, model_name="lstm")
     assert res["model_used"] == "lstm" and len(res["points"]) == 48
     assert all(p["lower_bound"] <= p["predicted"] <= p["upper_bound"] for p in res["points"])
+
+
+# --- 월별 백테스트 모델 (models/backtest_lstm.py, model_asof) -------------------------
+
+
+def _backtest_module():
+    models_dir = str(FORECAST_DIR / "models")
+    if models_dir not in sys.path:
+        sys.path.insert(0, models_dir)
+    import backtest_lstm
+
+    return backtest_lstm
+
+
+def test_backtest_cutoff_is_day_before_decision_hour():
+    pytest.importorskip("torch")
+    bt = _backtest_module()
+    assert bt.cutoff_for("2025-12", 11) == pd.Timestamp("2025-11-30 11:00")
+    assert bt.months("2025-12", 3) == ["2025-12", "2026-01", "2026-02"]
+
+
+def test_backtest_month_trains_only_before_cutoff_and_serves(tmp_path, monkeypatch, raw):
+    """그 달 모델은 cutoff 까지의 데이터로만 학습하고, model_asof 로 불러 예측한다."""
+    pytest.importorskip("torch")
+    bt = _backtest_module()
+    monkeypatch.setattr(bt, "CALIB_DAYS", 9)
+    import train_lstm
+
+    df = train_lstm.prepare(raw["demand"], "demand").reset_index(drop=True)
+    seen_max = []
+    real_train = bt.train_model
+
+    def spy(data, cols, epochs):
+        seen_max.append(data["datetime"].max())
+        return real_train(data, cols, epochs)
+
+    monkeypatch.setattr(bt, "train_model", spy)
+    ev = bt.train_month(df, "2026-02", 11, out_dir=tmp_path / "backtest", epochs=1)
+    cutoff = pd.Timestamp("2026-01-31 11:00")
+    assert ev["cutoff"] == str(cutoff) and ev["pi_type"] == "horizon_hour"
+    assert max(seen_max) == cutoff  # cutoff 뒤의 데이터는 학습에 들어가지 않는다
+    assert (tmp_path / "backtest" / "demand_lstm_2026-02.pt").exists()
+
+    monkeypatch.setattr(forecast_engine, "SAVED_DIR", tmp_path)
+    res = forecast_engine.run_forecast("demand", START, str(cutoff), 36, model_asof="2026-02")
+    assert res["model_used"] == "lstm@2026-02" and len(res["points"]) == 36
+    with pytest.raises(FileNotFoundError):  # 없는 달은 서빙 모델로 대체하지 않는다
+        forecast_engine.run_forecast("demand", START, str(cutoff), 36, model_asof="2026-03")
+
+
+def test_api_model_asof_is_demand_only(client):
+    r = client.post("/api/v1/forecast", json=_body(target="solar", model_asof="2026-02"))
+    assert r.status_code == 422
+    assert client.post("/api/v1/forecast", json=_body(model_asof="26-02")).status_code == 422

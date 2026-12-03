@@ -4,7 +4,11 @@
     예측_t, m_t : forecast_api POST /forecast, 결정 시각 = D 전날 (24 - lead)시, D 0~23시
                   (기준 예측과 같은 Day-ahead 조건, forecast_client.py). 예측 구간 기상은
                   config forecast.weather_input (forecast = 전날 예보, weather_forecast.py).
-                  예보를 못 받으면 관측으로 폴백하지 않고 멈춘다
+                  예보를 못 받으면 관측으로 폴백하지 않고 멈춘다.
+                  예측 모델은 config v4_forecast_model — backtest_monthly 면 그 날이 속한 달의
+                  forecast_api 백테스트 LSTM (그 달 1일 전날 결정 시각까지만 학습,
+                  요청의 model_asof).
+                  먼저 forecast_api 폴더에서 models/backtest_lstm.py 로 모델을 만들어 둔다
     실제_t      : collector GET /data/power_demand, 5분 → 1시간 평균 (forecast_api 학습과 같다)
     u_day       = mean_t (실제_t - 예측_t) / m_t
 u_day 를 v4_bin_edges 로 나눈 칸마다
@@ -86,12 +90,23 @@ def make_bins(days: dict[str, float], inner_edges: list[float]) -> list[dict]:
 # ── 데이터 (REST) ────────────────────────────────────────────────────────────
 
 
-def day_ahead_demand(day: date, cfg: forecast_client.ForecastConfig) -> tuple[list, list]:
-    """계획일 day 의 Day-ahead 수요 예측과 m_t (0~23시)."""
+def model_asof(day: date, forecast_model: str) -> str | None:
+    """확률표용 예측 모델. backtest_monthly → 그 날이 속한 달의 백테스트 모델 "YYYY-MM"
+    (forecast_api models/backtest_lstm.py: 그 달 1일 전날 결정 시각까지만 학습), serving → None."""
+    if forecast_model == "backtest_monthly":
+        return f"{day:%Y-%m}"
+    if forecast_model == "serving":
+        return None
+    raise ValueError(f"v4_forecast_model 은 backtest_monthly / serving: {forecast_model}")
+
+
+def day_ahead_demand(day: date, cfg: forecast_client.ForecastConfig,
+                     asof: str | None = None) -> tuple[list, list]:
+    """계획일 day 의 Day-ahead 수요 예측과 m_t (0~23시). asof 는 백테스트 모델 달."""
     start = datetime(day.year, day.month, day.day, tzinfo=forecast_client.KST)
     issued = start - timedelta(hours=cfg.lead_h)
     series = forecast_client.fetch(issued, cfg, targets=("demand",),
-                                   weather=cfg.weather_input)["demand"]
+                                   weather=cfg.weather_input, model_asof=asof)["demand"]
     first = cfg.lead_h - 1  # issued + 1h 가 0번째
     window = slice(first, first + cfg.horizon_h)
     expected = [start + timedelta(hours=h) for h in range(cfg.horizon_h)]
@@ -118,6 +133,7 @@ def build(dry_run: bool = False) -> dict:
     raw = read_stochastic_yaml()["scenario_generator"]
     period = cfg_value(raw["v4_period"], "date")
     inner = [float(x) for x in cfg_value(raw["v4_bin_edges"], "m_t 배")]
+    forecast_model = str(cfg_value(raw["v4_forecast_model"], "-"))
     first, last = date.fromisoformat(period["start"]), date.fromisoformat(period["end"])
     cfg = forecast_client.load_config()
     collector = os.environ["COLLECTOR_URL"]
@@ -125,7 +141,7 @@ def build(dry_run: bool = False) -> dict:
     records = []
     day = first
     while day <= last:
-        pred, margin = day_ahead_demand(day, cfg)
+        pred, margin = day_ahead_demand(day, cfg, model_asof(day, forecast_model))
         act = actual_demand(day, collector)
         u = u_day(act, pred, margin)
         inside = float(np.mean(np.abs(np.subtract(act, pred)) <= np.asarray(margin)))
@@ -148,6 +164,7 @@ def build(dry_run: bool = False) -> dict:
         "bin_edges": inner,
         "lead_h": cfg.lead_h,
         "weather_input": cfg.weather_input,
+        "forecast_model": forecast_model,
         "n_days": len(records),
         "u_day_mean": float(us.mean()),
         "hourly_inside_ratio": float(np.mean([r["inside_ratio"] for r in records])),

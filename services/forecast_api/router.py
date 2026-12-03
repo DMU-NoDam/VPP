@@ -20,6 +20,8 @@ TARGETS = ("demand", "solar", "wind")
 @router.post("/forecast", response_model=ForecastResponse)
 def forecast(req: ForecastRequest) -> ForecastResponse:
     targets = TARGETS if req.target == "all" else (req.target,)
+    if req.model_asof is not None and req.target != "demand":
+        raise HTTPException(status_code=422, detail="model_asof 는 target=demand 에만 쓸 수 있다")
     override = None
     if req.weather_override:
         override = pd.DataFrame([p.model_dump() for p in req.weather_override])
@@ -41,6 +43,7 @@ def forecast(req: ForecastRequest) -> ForecastResponse:
                 model_name=req.model,
                 pi_method=req.pi_method,
                 weather_override=use,
+                model_asof=req.model_asof,
             )
             forecasts[target]["weather_input"] = "observed" if use is None else "forecast"
         except (FileNotFoundError, ModelLoadError) as e:

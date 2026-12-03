@@ -21,7 +21,8 @@ KST = timezone(timedelta(hours=9))
 # 지점 1·2 는 좌표가 있고 3 은 없다. 일사량은 지점 1 만
 CFG = wf.WeatherConfig(url="http://fake", lead_days=2, timeout_s=1.0,
                        stations={1: (37.0, 127.0), 2: (35.0, 129.0)},
-                       temperature_stations=(1, 2, 3), irradiance_stations=(1,), offset_days=2)
+                       temperature_stations=(1, 2, 3), irradiance_stations=(1,), offset_days=2,
+                       retries=3, retry_wait_s=0.5)
 
 
 def _locations(first: str, hours: int, temps: list[float], rads: list[float]) -> list[dict]:
@@ -93,3 +94,35 @@ def test_weather_override_rejects_missing_hours(monkeypatch) -> None:
     times = [datetime(2026, 11, 2, 12, tzinfo=KST) + timedelta(hours=h) for h in range(36)]
     with pytest.raises(wf.WeatherForecastError, match="빈 시각"):
         wf.weather_override(times, datetime(2026, 11, 2, 11, tzinfo=KST), CFG)
+
+
+def test_get_json_retries_after_timeout(monkeypatch) -> None:
+    """Open-Meteo 가 한두 번 시간 초과돼도 다시 시도해 받는다 (365일 확률표 계산 중 실제로 났다)."""
+    import io
+
+    calls, waits = [], []
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        if len(calls) < 3:
+            raise TimeoutError("The read operation timed out")
+        return io.BytesIO(b'{"ok": 1}')
+
+    monkeypatch.setattr(wf.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(wf.time, "sleep", waits.append)
+    assert wf._get_json("http://fake", {"a": 1}, CFG) == {"ok": 1}
+    assert len(calls) == 3 and waits == [0.5, 0.5]
+
+
+def test_get_json_gives_up_after_retries(monkeypatch) -> None:
+    calls = []
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(wf.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(wf.time, "sleep", lambda s: None)
+    with pytest.raises(wf.WeatherForecastError, match="3번"):
+        wf._get_json("http://fake", {}, CFG)
+    assert len(calls) == 3

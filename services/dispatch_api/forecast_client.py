@@ -108,12 +108,14 @@ def _to_kst(text: str) -> datetime:
 
 def fetch(
     end: datetime, cfg: ForecastConfig, targets: tuple[str, ...] = TARGETS,
-    weather: str = "observed",
+    weather: str = "observed", model_asof: str | None = None,
 ) -> dict[str, TargetForecast]:
     """end 시각까지의 데이터로 targets 를 cfg.steps 시간 예측한다 (기본 세 target 모두).
 
     weather 가 "forecast" 면 수요 예측 구간 기상으로 전날 예보를 넘긴다 (못 받으면
     WeatherForecastError). "observed" 면 forecast_api 기본 (관측값을 예보 대용).
+    model_asof ("YYYY-MM", 수요만) 를 주면 forecast_api 의 그 달 백테스트 모델로 예측한다
+    (v4 확률표용, scripts/build_scenario_v4.py). None 이면 서빙 모델.
     """
     end = end.astimezone(KST)
     payload = {
@@ -124,6 +126,8 @@ def fetch(
     }
     if len(targets) != 1 and set(targets) != set(TARGETS):
         raise ValueError(f"target 은 하나 또는 세 개 모두여야 한다: {targets}")
+    if model_asof is not None:
+        payload["model_asof"] = model_asof
     if weather == "forecast" and "demand" in targets:
         times = [end + h * HOUR for h in range(1, cfg.steps + 1)]
         payload["weather_override"] = weather_forecast.weather_override(times, end)

@@ -120,9 +120,9 @@ docker-compose up --build
 - Pyomo + HiGHS
 - 1단계(Day-ahead): 시나리오와 무관한 발전기 기동/정지 결정
 - 2단계(Real-time): 시나리오별 출력과 부하차단
-- 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 과거 37일 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
+- 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 최근 12개월 (365일) 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 오차는 그날을 학습하지 않은 월별 백테스트 모델 (forecast_api `models/backtest_lstm.py`) 로 잰다. 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
 - VSS = EEV − RP, `vss_pct` = VSS / EEV × 100
-- 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.1%): 계획일 2026-11-03 VSS 3.26%, 2026-11-04 VSS 4.60% (대시보드 VSS 타일). 하루치 값이라 날짜에 따라 3% 근처에서 달라질 수 있다
+- 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.1%): 계획일 2026-11-03 VSS 6.73%, 2026-11-04 VSS 10.96% (대시보드 VSS 타일). 날짜에 따라 달라질 수 있다
 - 대시보드 Two-Stage 탭의 발전원 조합 15개 비교는 `scripts/measure_vss_mix.py` 로 최신 계획일에 미리 계산한 `services/dashboard/vss_mix.json` 을 읽는다
 - 정식화와 측정 기록은 [docs/formulation.md](docs/formulation.md) 7~9장
 
@@ -186,4 +186,4 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 | 이권희 | A 데이터·인프라 | collector 수집 파이프라인(KPX·data.go.kr·기상청·K-water), CSV 스냅샷과 data_api, `docs/data_sources.md`, 발전기 데이터 |
 | 최진솔 | B 예측 | forecast_api, LightGBM·LSTM 학습과 비교, Conformal 예측구간, 피처 엔지니어링 |
 | 육나윤 | C 최적화 | UC/ED MILP, Rule-based 베이스라인, ESS, 탄소 계산, 제약 사후 검증, config 로더, KPI 측정 스크립트, CI |
-| 민도현 | D 확률·문서·통합 | 시나리오 생성기(v4 확률표), Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동·전날 기상 예보 입력, 발전원 조합별 VSS, 대시보드, `formulation.md`·`api_spec.md` |
+| 민도현 | D 확률·문서·통합 | 시나리오 생성기(v4 확률표, 월별 백테스트 모델), Two-Stage Stochastic·VSS, 미리 계산, forecast_api 연동·전날 기상 예보 입력, 발전원 조합별 VSS, 대시보드, `formulation.md`·`api_spec.md` |

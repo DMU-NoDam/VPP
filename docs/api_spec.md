@@ -43,6 +43,7 @@
 | `horizon_hours` | integer (24~168) | O | 예측 시간 범위 |
 | `model` | `"auto"` \| `"lightgbm"` \| `"lstm"` | X (기본 `auto`) | `auto`는 대상별로 기준을 통과한 모델 중 더 정확한 모델 (현재 세 대상 모두 LSTM). LSTM을 쓸 수 없으면 LightGBM으로 대체 |
 | `pi_method` | `"conformal"` \| `"quantile"` | X (기본 `conformal`) | 현재 conformal만 구현. `quantile`은 501 (`MODEL_NOT_IMPLEMENTED`) |
+| `model_asof` | string `YYYY-MM` | X | 그 달의 수요 **백테스트** LSTM 으로 예측 (`models/backtest_lstm.py`, 그 달 1일 전날 11시까지만 학습). `target: "demand"` 만 (아니면 422), 없는 달이면 500 (`MODEL_LOAD_ERROR`, 서빙 모델로 대체하지 않는다). 응답 `model_used` 는 `"lstm@YYYY-MM"`. v4 확률표 계산용 |
 | `weather_override` | `[{datetime, temperature_c?, irradiance?}]` | X | 예측 구간 기상 **예보** (수요 target 만). 준 시각·값은 관측값 대신 쓴다. `temperature_c` = 전국 13개 지점 평균 기온(℃), `irradiance` = 태양광 7개 지점 평균 일사량(MJ/m², 1시간 합). 비우면 지금처럼 관측값을 예보 대용으로 쓴다 |
 
 ```json
@@ -276,10 +277,10 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 방법은 [formulation.md](formulation.md) 7절. 기준 예측의 **수요만** 흔들고 태양광·풍력은 예측 그대로 둔다.
 무작위가 없어 같은 기준 예측이면 항상 같은 결과다.
 
-- **v4 (기본)**: 수요_t = 예측_t + u_s x m_t (m_t = forecast_api 90% 구간 반폭). u_s 와 확률은 과거 37일
-  (계획일 2026-10-26 ~ 12-01) 의 예측 오차 u_day = mean_t (실제 − 예측) / m_t 를 10칸으로 나눈 표
-  (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`, 전날 기상 예보 조건) 에서 읽는다. 시나리오 10개,
-  확률 0.027 ~ 0.216.
+- **v4 (기본)**: 수요_t = 예측_t + u_s x m_t (m_t = forecast_api 90% 구간 반폭). u_s 와 확률은 최근 12개월
+  (계획일 2025-12-01 ~ 2026-11-30, 365일) 의 예측 오차 u_day = mean_t (실제 − 예측) / m_t 를 10칸 (0.25 간격) 으로 나눈 표
+  (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`) 에서 읽는다. 오차는 월별 백테스트 모델 (`model_asof`) 과
+  전날 기상 예보로 잰다 (모델이 학습하지 않은 날). 시나리오 10개, 확률 0.047 ~ 0.153.
   **기준 예측에 m_t 가 없으면 (`base_profile` 폴백, 구간 없는 `base`) v3 로 폴백**하고 `generator_note` 에 이유를 적는다.
 - **v3**: 수요 x (1 ± `demand_step_pct` x k / 100), k = 1..`demand_steps`, 확률 균등.
 
@@ -332,14 +333,14 @@ config 면 `null`). `generator` 는 실제로 쓴 생성기, `generator_note` �
             "start": "2026-11-03T00:00:00+09:00", "issued_at": "2026-11-02T11:00:00+09:00",
             "source": "forecast_api", "weather_input": "forecast" },
   "scenarios": [
-    { "scenario_id": "U+1.27", "probability": 0.054, "label": "구간 위 끝 +1.27배",
-      "peak_net_load_mw": 72813.3, "demand_dev_pct": 6.86, "solar_dev_pct": 0.0, "wind_dev_pct": 0.0,
-      "demand_mw": [60822.5, 58652.8], "solar_mw": [0.0, 0.0], "wind_mw": [408.4, 402.0] }
+    { "scenario_id": "U+1.40", "probability": 0.107, "label": "구간 위 끝 +1.40배",
+      "peak_net_load_mw": 73194.8, "demand_dev_pct": 7.61, "solar_dev_pct": 0.0, "wind_dev_pct": 0.0,
+      "demand_mw": [61079.1, 58905.9], "solar_mw": [0.0, 0.0], "wind_mw": [408.4, 402.0] }
   ],
   "checks": [
     { "name": "시나리오 수 ≥ 10", "ok": true, "detail": "10개" },
     { "name": "확률 합 = 1", "ok": true, "detail": "1.000000" },
-    { "name": "기대 수요 편향 ≤ 1%", "ok": true, "detail": "확률 가중 평균 vs 기준 예측 +0.81%" },
+    { "name": "기대 수요 편향 ≤ 1%", "ok": true, "detail": "확률 가중 평균 vs 기준 예측 +0.44%" },
     { "name": "물리 범위", "ok": true, "detail": "수요 ≥ 0. 0 에서 자른 값 0개" }
   ]
 }
@@ -347,9 +348,9 @@ config 면 `null`). `generator` 는 실제로 쓴 생성기, `generator_note` �
 
 (2026-12-02 로컬 실행값, 계획일 11/3 기준 예측. 숫자는 소수 일부를 줄였다.)
 
-`scenarios` 는 수요가 낮은 쪽부터다. v4 id 는 `U` + u_s (`U-0.69` … `U+1.27`), v3 id 는 `D` + 변화율 (%)
-(`D-10` … `D+10`, 폭이 정수가 아니면 `D+2.5` 꼴) 이다. v4 는 과거 오차가 위로 치우쳐 (평균 u +0.150) 기대 수요가
-기준 예측보다 조금 높다 (위 예시 +0.81%). 각 시나리오의 `scenario_id`·`probability`·`demand_mw`·`solar_mw`·`wind_mw` 를 그대로
+`scenarios` 는 수요가 낮은 쪽부터다. v4 id 는 `U` + u_s (`U-1.37` … `U+1.40`), v3 id 는 `D` + 변화율 (%)
+(`D-10` … `D+10`, 폭이 정수가 아니면 `D+2.5` 꼴) 이다. v4 는 과거 오차가 위로 치우쳐 (평균 u +0.080) 기대 수요가
+기준 예측보다 조금 높다 (위 예시 +0.44%). 각 시나리오의 `scenario_id`·`probability`·`demand_mw`·`solar_mw`·`wind_mw` 를 그대로
 `/dispatch/stochastic` 의 `scenarios` 로 넘기면 된다.
 
 ## POST /api/v1/dispatch/stochastic (dispatch_api `:8002`)
@@ -464,7 +465,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
       "reserve_pct": 14.2, "shed_mw": 0.0, "ess_mw": 0.0, "co2_t": 31500.0 }
   ],
   "scenarios": [
-    { "scenario_id": "U-0.69", "probability": 0.081,
+    { "scenario_id": "U-1.37", "probability": 0.047,
       "cost": { "fuel_won": 1.49e10, "startup_won": 3.1e8, "recourse_won": 2.0e8,
                 "shed_won": 0.0, "total_won": 1.541e10 },
       "shed_mwh": 0.0, "rt_adjust_mwh": 1850.0, "hours": null }
@@ -500,13 +501,13 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 ```json
 {
-  "state": "done", "computed_at": "2026-12-02T16:14:02+09:00",
+  "state": "done", "computed_at": "2026-12-03T10:04:57+09:00",
   "n_scenarios": 10, "reserve_ratio": 0.0, "reserve_mw": 700.0,
   "shed_penalty_won_per_mwh": 3093000.0,
   "time_limit_s": null, "mip_gap": 0.001,
   "result": { "status": "optimal", "solve_time_s": 7.0, "start": "2026-11-04T00:00:00+09:00",
               "base_source": "forecast_api", "scenario_generator": "v4",
-              "vss": { "rp_won": 95460000000.0, "eev_won": 100060000000.0, "vss_pct": 4.60, "...": "..." },
+              "vss": { "rp_won": 95400000000.0, "eev_won": 107140000000.0, "vss_pct": 10.96, "...": "..." },
               "...": "..." },
   "error": null
 }

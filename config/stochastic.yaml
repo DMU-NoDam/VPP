@@ -156,20 +156,27 @@ scenario_generator:
     unit: "-"
     source: "config/ 안의 파일 이름. build_scenario_v4.py 의 결과"
   v4_period:
-    value: {start: "2026-10-26", end: "2026-12-01"}
+    value: {start: "2025-12-01", end: "2026-11-30"}
     unit: date
     source: >-
-      [근거] u_day 를 구하는 과거 계획일 (양 끝 포함). 시작 = forecast_api 서빙 모델(LSTM)의 test 구간 시작
-      (demand_lstm_eval.json test_period, 이전 날은 학습에 쓰여 오차가 작게 잡힌다).
-      끝 = 실측 수요가 24시간 다 있는 마지막 날 (2026-12-02 측정)
+      [근거] u_day 를 구하는 과거 계획일 (양 끝 포함, 최근 12개월 — D 결정 2026-12-02). 모델이 학습하지 않은
+      날이어야 하므로 v4_forecast_model 의 월별 백테스트 모델을 쓴다. 끝 = 실측 수요가 24시간 다 있는
+      마지막 날까지 중 백테스트 모델이 있는 12개월 (2025-12 ~ 2026-11 모델, 2026-12-02 측정). 이전 표는 서빙 모델의 test 구간 2026-10-26 ~ 12-01 (37일) 이었다
+  v4_forecast_model:
+    value: backtest_monthly
+    unit: "-"
+    source: >-
+      backtest_monthly = 그 날이 속한 달의 forecast_api 백테스트 수요 LSTM (models/backtest_lstm.py, 그 달 1일
+      전날 11시까지만 학습, 4주 calib 로 m_t). serving = 지금 서빙 모델 (학습 마감 이후 날에만 맞다).
+      매달 다른 모델이라 "지금 모델 한 개" 가 아니라 "이 구조의 Day-ahead 오차 분포" 다
   v4_bin_edges:
-    value: [-0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    value: [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
     unit: "m_t 배"
     source: >-
-      [가정] u_day 칸의 안쪽 경계 (양 끝은 -∞, +∞ → 10칸). 0.2 간격. 2026-12-02 37일 분포
-      (-0.775 ~ +1.160) 를 본 뒤 빈 칸이 없게 정했다 (D 결정). 처음 제안한 -0.9 ~ 0.9 경계는
-      u < -0.9 칸이 비어 시나리오가 9개였다. VSS 결과를 보고 고른 값이 아니다.
-      칸은 [아래, 위) — 경계값은 위 칸에 든다
+      [가정] u_day 칸의 안쪽 경계 (양 끝은 -∞, +∞ → 10칸). 0.25 간격, 0 중심 대칭. 12개월 (365일) 분포
+      (-2.61 ~ +2.54, 5%·95% 분위 -0.98·+1.31) 를 본 뒤 양 끝 칸에 날이 몰리지 않게 정했다 (D 결정 2026-12-02,
+      칸별 17·24·37·39·56·49·49·32·23·39일). 이전 0.2 간격 (-0.6 ~ 1.0) 은 37일 표용이었고 365일에서는 맨 아래
+      칸에 63일이 몰렸다. VSS 결과를 보고 고른 값이 아니다. 칸은 [아래, 위) — 경계값은 위 칸에 든다
 
   # v3
   demand_steps:
@@ -209,7 +216,7 @@ scenario_generator:
     unit: "%"
     source: >-
       [가정] 확률 가중 평균 수요 vs 기준 예측 허용 편향. v3 는 위·아래 대칭이라 정상이면 0,
-      v4 는 과거 오차가 위로 치우쳐 (E[u] +0.150) 0 이 아니다 (11/3 +0.81%)
+      v4 는 과거 오차가 위로 치우쳐 (12개월 표 E[u] +0.080) 0 이 아니다 (11/3 +0.44%)
 
   # 폴백 기준 예측. 요청의 base 가 null 이고 forecast_api 도 실패하면 쓴다 (아래 forecast 블록).
   base_profile:
@@ -286,6 +293,15 @@ forecast:
     value: 30
     unit: s
     source: "[가정] Open-Meteo·collector 응답 대기"
+  weather_forecast_retries:
+    value: 3
+    unit: count
+    source: >-
+      [가정] Open-Meteo 조회 시도 횟수. 365일 확률표 계산 중 한 번 시간 초과로 멈춘 적이 있다 (2026-12-02)
+  weather_forecast_retry_wait:
+    value: 5
+    unit: s
+    source: "[가정] 다시 시도하기 전 대기"
   weather_stations:
     value:
       108: [37.566, 126.9784]
