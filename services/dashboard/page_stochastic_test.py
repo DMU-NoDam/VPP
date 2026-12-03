@@ -6,6 +6,9 @@
     정하며, 화면의 출력은 10개 시나리오 출력의 기대값이다. 태양광·풍력은 날씨로 예측한 값 그대로
     들어오는 공급이다 (켜고 끄지 않는다). 계획일은 계산할 때의 최신 계획일 (VSS 타일과 같다).
 
+결과는 dispatch_api 가 계획일마다 계산해 둔 GET /api/v1/dispatch/stochastic/mix/latest 를 먼저 읽고,
+없으면 (서버가 아직 계산 전이거나 응답하지 않으면) 저장소 스냅샷 vss_mix.json 을 읽는다.
+
 조합 목록·3D 단지·지표 패널은 한 화면(scene3d.html)에 넣는다. 조합·시간대·수요를 눌러도 페이지를
 다시 그리지 않고 화면 안에서 불이 서서히 켜지고 꺼지게 하려고, 15 조합의 값을 미리 묶어 넘긴다
 (vss_mix.view_model). 결과는 scripts/measure_vss_mix.py 가 미리 계산한 vss_mix.json 이다.
@@ -19,6 +22,8 @@ from pathlib import Path
 import streamlit as st
 import vss_mix as mix
 
+import logic
+
 SCENE = Path(__file__).with_name("scene3d.html")
 # three.js r128 (MIT). CDN 대신 이 파일들을 HTML 에 넣어 인터넷 없이도 3D 가 뜨게 한다
 VENDOR = Path(__file__).with_name("vendor")
@@ -26,10 +31,38 @@ VENDOR_FILES = ("three.min.js", "OrbitControls.js")
 APP_HEIGHT = 860  # scene3d.html 의 #app 높이(840) + 여백
 
 
+SETTINGS = logic.load_settings()
+
+
+@st.cache_data(ttl=SETTINGS.cache_ttl_s, show_spinner=False)
+def fetch_live() -> dict | None:
+    """서버가 미리 계산한 조합별 VSS (StochasticMixLatest). 응답이 없으면 None."""
+    url = (f"{logic.service_urls()['dispatch_api']}{logic.API_PREFIX}"
+           "/dispatch/stochastic/mix/latest")
+    res = logic.call_api("GET", url, timeout=SETTINGS.api.timeout_short_s)
+    return res.data if res.ok else None
+
+
 @st.cache_data(ttl=600)
-def load_data() -> dict | None:
-    """측정 결과 (파일이 바뀌면 10분 안에 다시 읽는다)."""
+def load_snapshot() -> dict | None:
+    """저장소 스냅샷 (파일이 바뀌면 10분 안에 다시 읽는다)."""
     return mix.load()
+
+
+def load_data() -> tuple[dict | None, dict]:
+    """(결과, 출처). 서버 결과 → 없으면 스냅샷."""
+    return mix.pick_source(fetch_live(), load_snapshot())
+
+
+def source_text(src: dict) -> str:
+    """캡션용 출처 한 줄."""
+    if src["kind"] != "live":
+        return "저장소 스냅샷 (서버 결과 없음 — scripts/measure_vss_mix.py 로 만든 vss_mix.json)"
+    at = src.get("computed_at")
+    when = f"{at[5:10].replace('-', '/')} {at[11:16]}" if at else "-"
+    state = {"running": " · 새 계획일 계산 중",
+             "error": " · 마지막 계산 실패"}.get(src["state"], "")
+    return f"서버 계산 ({when}){state}"
 
 
 def inline_vendor(html: str) -> str:
@@ -83,9 +116,11 @@ def render_comparison(data: dict) -> None:
 
 
 def render() -> None:
-    data = load_data()
+    data, src = load_data()
     if data is None:
-        st.warning("측정 결과(vss_mix.json)가 없습니다. 레포 루트에서 "
+        st.warning("서버 결과도 측정 결과(vss_mix.json)도 없습니다. "
+                   "dispatch_api 가 계산을 끝낼 때까지 "
+                   "기다리거나, 레포 루트에서 "
                    "`python scripts/measure_vss_mix.py --json services/dashboard/vss_mix.json` "
                    "을 실행하세요.", icon=":material/hourglass_empty:")
         return
@@ -97,5 +132,5 @@ def render() -> None:
         f"계획일 {data['plan_day']} (forecast_api Day-ahead, "
         f"데이터 {data['base_issued_at']} 까지) · "
         f"{mix.scenario_caption(data)} · 태양광·풍력은 날씨 예측값 · "
-        "전날 켜고 끄기를 정하고 출력은 시나리오 기대값 · scripts/measure_vss_mix.py 로 계산"
+        f"전날 켜고 끄기를 정하고 출력은 시나리오 기대값 · {source_text(src)}"
     )

@@ -33,8 +33,21 @@ DAY_HOURS = tuple(range(7, 19))
 EXPECTED = "예측"
 
 
+def pick_source(live: dict | None, snapshot: dict | None) -> tuple[dict | None, dict]:
+    """보여 줄 결과와 출처. 서버 결과(GET /dispatch/stochastic/mix/latest)에 result 가 있으면 그것,
+    없으면 (계산 전·꺼짐·응답 없음) 저장소 스냅샷 vss_mix.json.
+
+    출처: {"kind": "live", "state": 서버 상태, "computed_at": 계산 시각} 또는 {"kind": "snapshot"}.
+    서버가 새 계획일을 계산 중(running)이거나 실패(error)해도 이전 result 가 있으면 그걸 보여 준다.
+    """
+    if live and live.get("result"):
+        return live["result"], {"kind": "live", "state": live.get("state"),
+                                "computed_at": live.get("computed_at")}
+    return snapshot, {"kind": "snapshot"}
+
+
 def load(path: Path = DATA_PATH) -> dict | None:
-    """측정 결과 JSON. 없으면 None."""
+    """저장소 스냅샷 JSON (scripts/measure_vss_mix.py 결과). 없으면 None."""
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))

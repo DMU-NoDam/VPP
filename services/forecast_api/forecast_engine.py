@@ -106,14 +106,18 @@ def _load_lstm(target: str, asof: str | None = None):
 
 
 def _future_exog(target: str, history: pd.DataFrame, horizon_hours: int,
-                 weather_override: pd.DataFrame | None = None) -> pd.DataFrame:
+                 weather_override: pd.DataFrame | None = None,
+                 future_start: pd.Timestamp | None = None) -> pd.DataFrame:
     """미래 horizon_hours 시간의 달력·기상 피처 표 (lag 제외).
 
+    future_start: 첫 예측 시각. None 이면 history 마지막 시각 + 1h (과거 값을 이어 쓰는 모델은
+                  이래야 한다). direct 모델은 데이터가 끝난 뒤의 시각부터도 만들 수 있다.
     기상값 우선순위: (0) weather_override(요청이 준 예보) → (1) 그 시각의 관측값(예보 대용)
                     → (2) history에 있는 값 → (3) history의 시간대별 평균
     """
     cols = weather_columns(target)
-    future_start = history["datetime"].max() + pd.Timedelta(hours=1)
+    if future_start is None:
+        future_start = history["datetime"].max() + pd.Timedelta(hours=1)
     future_idx = pd.date_range(future_start, periods=horizon_hours, freq="h")
     ctx_idx = pd.date_range(future_start - pd.Timedelta(hours=_CONTEXT_BEFORE_H),
                             future_idx[-1] + pd.Timedelta(hours=_CONTEXT_AFTER_H), freq="h")
@@ -168,9 +172,10 @@ def _recursive_forecast(target: str, model, history: pd.DataFrame,
 
 def _direct_forecast(target: str, model, history: pd.DataFrame,
                      horizon_hours: int,
-                     weather_override: pd.DataFrame | None = None) -> pd.DataFrame:
+                     weather_override: pd.DataFrame | None = None,
+                     future_start: pd.Timestamp | None = None) -> pd.DataFrame:
     """기상 + 달력만으로 각 시각을 한 번에 예측한다 (과거 발전량 안 씀)."""
-    exog = _future_exog(target, history, horizon_hours, weather_override)
+    exog = _future_exog(target, history, horizon_hours, weather_override, future_start)
     pred = model.predict(exog[feature_columns(target)].to_numpy(dtype=float))
     if TARGET_MODE[target] == "cf":
         capacity = float(history["capacity_mw"].iloc[-1])  # 예측 시점의 최신 설비용량
@@ -263,12 +268,17 @@ def run_forecast(target: str, start_date: str, end_date: str,
                   horizon_hours: int, model_name: str = "auto",
                   pi_method: str = "conformal",
                   weather_override: pd.DataFrame | None = None,
+                  start_at_end_date: bool = False,
                   model_asof: str | None = None) -> dict:
     """단일 target에 대한 예측 + PI + metrics를 전부 만들어서 반환.
 
     model_name: "auto"면 SERVING_MODEL(target별 더 정확한 모델), "lightgbm"/"lstm"이면 그 모델.
                 auto인데 LSTM을 쓸 수 없으면(파일·torch 없음) LightGBM으로 대체한다.
     model_asof: "YYYY-MM" 이면 그 달의 백테스트 LSTM (수요만, 대체 없이 없으면 FileNotFoundError).
+    start_at_end_date: True 면 데이터가 end_date 전에 끝나도 end_date + 1h 부터 예측한다.
+                       과거 값을 쓰지 않는 direct 모델 (태양광·풍력 LightGBM) 만
+                       — 아니면 ValueError.
+                       실측이 늦게 들어오는 태양광·풍력을 실시간 Day-ahead 로 예측할 때 쓴다.
     weather_override: 예측 구간 기상 예보 (index = tz 없는 한국 시각,
                       컬럼 = weather_columns 일부).
                       주면 그 시각의 관측값 대신 쓴다.
@@ -282,6 +292,9 @@ def run_forecast(target: str, start_date: str, end_date: str,
         raise NotImplementedError(
             f"pi_method={pi_method!r}는 아직 지원하지 않음 (conformal만 구현)")
 
+    if start_at_end_date and not (model_name == "lightgbm" and STRATEGY[target] == "direct"):
+        raise ValueError("start_at_end_date 는 과거 값을 쓰지 않는 direct 모델 "
+                         "(model=lightgbm, target=solar/wind) 에만 쓸 수 있다")
     raw = get_mock_data(target, start=start_date, end=end_date)
     choice = SERVING_MODEL[target] if model_name == "auto" else model_name
     if model_asof is not None:
@@ -307,7 +320,12 @@ def run_forecast(target: str, start_date: str, end_date: str,
         pi_info["pi_type"] = evaluation.get("pi_type", "horizon")
     else:
         model, model_used = _load_model(target)
-        forecast_df = forecast_path(target, model, raw, horizon_hours, weather_override)
+        if start_at_end_date:
+            start = pd.Timestamp(end_date) + pd.Timedelta(hours=1)
+            forecast_df = _direct_forecast(target, model, raw, horizon_hours, weather_override,
+                                           start)
+        else:
+            forecast_df = forecast_path(target, model, raw, horizon_hours, weather_override)
         pi_info = _load_pi(target)
     preds = forecast_df["predicted"].to_numpy()
 

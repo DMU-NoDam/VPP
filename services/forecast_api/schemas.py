@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 Target = Literal["demand", "solar", "wind", "all"]
 ModelName = Literal["auto", "lightgbm", "lstm"]
@@ -20,11 +20,17 @@ PiMethod = Literal["conformal", "quantile"]
 
 
 class WeatherPoint(BaseModel):
-    """예측 구간 한 시각의 기상 (예보). 비운 값은 기존처럼 관측값을 쓴다."""
+    """예측 구간 한 시각의 기상 (예보). target 마다 그 target 의 기상 컬럼이 모두 있을 때만 쓴다.
+
+    지점별 컬럼은 data_client.weather_columns 이름 그대로 더 붙인다:
+    irradiance_{지점} (태양광 7곳, MJ/m²), wind_speed_{지점}·wind_speed (풍력 6곳, m/s).
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     datetime: datetime
     temperature_c: float | None = None  # 수요용 전 지점 평균 기온 (℃)
-    irradiance: float | None = None     # 수요용 태양광 지점 평균 일사량 (MJ/m², 1시간 합)
+    irradiance: float | None = None     # 태양광 지점 평균 일사량 (MJ/m², 1시간 합) — 수요·태양광
 
 
 class ForecastRequest(BaseModel):
@@ -34,6 +40,13 @@ class ForecastRequest(BaseModel):
     horizon_hours: int = Field(..., ge=24, le=168, description="예측 시간 범위 (24~168)")
     model: ModelName = "auto"
     pi_method: PiMethod = "conformal"
+    start_at_end_date: bool = Field(
+        False,
+        description="true 면 데이터가 end_date 전에 끝나도 end_date + 1h 부터 예측한다. 과거 값을 "
+                    "쓰지 않는 model=lightgbm 의 solar/wind 만 (아니면 422). "
+                    "실측이 늦는 태양광·풍력의 "
+                    "실시간 Day-ahead 용",
+    )
     model_asof: str | None = Field(
         None, pattern=r"^\d{4}-\d{2}$",
         description="YYYY-MM 이면 그 달의 수요 백테스트 LSTM (models/backtest_lstm.py) 으로 "

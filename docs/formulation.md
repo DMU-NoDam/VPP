@@ -437,7 +437,8 @@ forecast_api `POST /forecast` (REST) 가 시간별 예측 $\hat D_t$ 와 90% 구
 |---|---|---|
 | 결정 시각 | 계획일 전날 11시 | `forecast.lead` = 13h [가정]. 과제 원문 "1단계(Day-ahead)". 🟨 하루전 발전계획 확정 시각은 전력시장운영규칙 확인 필요 |
 | 예측 시점 | 13~36시간 뒤 | 결정 시각까지의 데이터로 36시간을 받아 뒤의 24시간 (계획일 0~23시) |
-| 계획일 | 세 target 모두 결정 시각까지 데이터가 있는 가장 최근 날 | 수요와 태양광·풍력의 데이터 끝이 다르다 |
+| 계획일 | **수요** 데이터가 결정 시각까지 있는 가장 최근 날 (보통 내일, `forecast.plan_day_basis: demand`). 실패하면 세 target 모두 데이터가 있는 가장 최근 날로 폴백 | 태양광·풍력 실측 (KPX 연료원별 거래량) 은 약 4주 늦게 들어온다 (2026-12-03 기준 11/4 까지). 세 target 공통 기준이면 계획일이 한 달 전이 된다 |
+| 태양광·풍력 (실시간) | 과거 발전량 없이 direct LightGBM + 전날 예보 기상 (`renewable_model: lightgbm`, forecast_api `start_at_end_date`) | **[근거]** 2026-12-03 비교 (계획일 9/28 ~ 11/4, 38일, 둘 다 전날 예보 기상): 태양광 nMAE 2.17% vs LSTM + 실측 2.06%, 풍력 8.78% vs 9.23%. 실측이 없어도 거의 같다. 재생 합 오차 (MAE 약 400 MW) 는 수요 예측 오차 (2,146 MW) 의 1/5 이다 |
 | 음수 예측 | 태양광·풍력은 0 | |
 | 폴백 | `base_profile` (2026-09-21 실측 평균, 구간 없음) → 생성기도 v3 로 폴백 | forecast_api 를 쓸 수 없을 때 |
 
@@ -682,6 +683,12 @@ v0.12 에서 기본 설정을 아래로 바꿨다. **[가정]** 항목은 근거
 |---|---|---|---|---|---|---|
 | 2026-11-03 | 측정 스크립트 (위 표) | 906.8 | 888.1 | 972.3 | 6.73% | — |
 | 2026-11-04 | `GET /dispatch/stochastic/latest` (대시보드 VSS 타일), `scripts/measure_vss_mix.py` 기준 조합 | 954.0 | 935.5 | 1,071.4 | 10.96% | 28 MWh |
+| **2026-12-03** | 실시간 계획일 (수요 기준, 태양광·풍력 LightGBM + 전날 예보), 타일·`measure_vss_mix.py` 기준 조합, gap 0.01% | 1,086.2 | 1,064.6 | 1,223.1 | **11.19%** | 14 MWh |
+
+같은 12/3 을 gap 0.1% 로 풀면 EV 가 덜 최적인 해 (1,064.8 억) 로 끝나 EEV 1,252.9 억, VSS 13.30% 가 된다 — EV 0.02% 차이가 VSS
+2.1%p 차이가 된다. 그래서 `precompute.mip_gap` 을 0.01% 로 낮췄다 (2026-12-03, 측정 스크립트와 같다). 11/3 v3·v4 표와 11/4 는
+태양광·풍력 실측이 있던 날로, 태양광·풍력을 서빙 LSTM (관측 기상) 으로 예측했다. 11/3 을 실시간 방식 (LightGBM + 예보) 으로
+바꾸면 VSS 가 6.73% → 3.55% 로 바뀐다 (주로 풍력 예측 158 → 583 MW, 18시) — VSS 는 태양광·풍력 점 예측에도 민감하다.
 
 이전 37일 표로는 11/3 3.26%, 11/4 4.60% 였다. 🟨 이틀 모두 3% 를 넘지만, VSS 를 비용 항목 (부하차단 페널티 등) 으로 나눠
 보지는 않았고 여러 날의 분포도 아직 모른다.
@@ -911,6 +918,7 @@ $$
 | v0.11 | 3장 "한눈에 보기" 정리, 예비율(S5)·당일 기동 유무별 VSS 측정표 추가. VSS 비용 분해(거의 전부 부하차단 페널티), 스펙 MAPE 4% 오차 실험 추가 |
 | v0.12 | 기본 모델 변경 (2026-11-12): 당일 추가 기동 끔, 1단계 예비력 고정 700MW (주파수제어 예비력, 예비율 0), $K$ 3,093원/kWh, LNG 무부하비, 수급 등호(S1 상한). 8.2 에 가정표·예비력 스윕·변경 전후 측정 추가 |
 | v0.13 | 시나리오 생성기 교체 (2026-12-02, 7절): v2 (AR(1) 표본·forward selection·seed) 삭제 → v3 (수요 ±2~10%, 균등) → v4 기본 (예측 + u x 90% 구간 반폭, 확률은 과거 37일 오차 분포). 수요 예측 구간 기상을 Open-Meteo 전날 예보로 (forecast_api `weather_override`). 2단계 모델은 그대로. 8.2 에 v3·v4 비교와 현재 값 (11/3 3.26%, 11/4 4.60%) 추가, v2 시점 측정은 기록용으로 표시 |
+| v0.15 | 대시보드 Two-Stage 탭 (발전원 조합 15개 VSS) 도 서버가 계획일마다 계산 (`vss_mix_compute.py`, `GET /dispatch/stochastic/mix/latest`). 실시간 계획일 (2026-12-03, 7.2): 계획일을 수요 데이터 기준으로 (보통 내일). 태양광·풍력은 과거 발전량 없이 LightGBM + 전날 예보 (forecast_api `start_at_end_date`, 지점별 `weather_override`). `precompute` gap 0.1% → 0.01%, 갱신 24h → 1h. 12/3 VSS 11.19% |
 | v0.14 | v4 확률표를 최근 12개월 (365일) 로 (2026-12-02, 7.3): 월별 백테스트 LSTM (forecast_api `models/backtest_lstm.py`, `model_asof`) 으로 학습하지 않은 날의 오차를 잰다. 칸 경계 0.25 간격 (−1.0 ~ 1.0). 11/3 VSS 6.73%, 11/4 10.96% |
 
 ## 10. 위기 시나리오 `[C]`
@@ -946,7 +954,8 @@ $$
 | `units.py` | Stochastic 용 발전기 제원 (`generators.yaml`) 과 연료비 조회, config 읽기 `[D]` |
 | `scripts/build_scenario_v4.py` | 7.3 의 v4 확률표 (`config/scenario_v4.json`) `[D]` |
 | forecast_api `models/backtest_lstm.py` | 7.3 의 월별 백테스트 수요 LSTM (`saved/backtest/`, 요청의 `model_asof`) `[D]` |
-| `scripts/measure_vss_mix.py` | 발전원 조합별 VSS (대시보드 Two-Stage 탭, `services/dashboard/vss_mix.json`) `[D]` |
+| `vss_mix_compute.py` | 발전원 조합별 VSS (대시보드 Two-Stage 탭). `precompute.py` 가 계획일마다 풀어 `/dispatch/stochastic/mix/latest` 로 낸다 `[D]` |
+| `scripts/measure_vss_mix.py` | 같은 계산을 특정 계획일로 손으로 돌리고, 대시보드 스냅샷 (`services/dashboard/vss_mix.json`) 을 만든다 `[D]` |
 | `service.py` | 유스케이스 조립 (route 는 검증·호출·직렬화만) |
 | `scripts/measure_dispatch_kpi.py` | 절감률·응답시간·ESS 피크 감소율·제약 위반 반복 측정 |
 

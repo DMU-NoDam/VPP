@@ -42,7 +42,7 @@
 
 - **collector**: 기동 시 `data/csv`를 메모리에 올리고 `GET /data/{name}`으로 내보낸다. `COLLECT_ENABLED=true`면 마지막 시각 이후 결측 구간을 API로 백필하고 `INTERVAL_SEC`(기본 300초)마다 반복한다. 기본값은 `false`라 API 키 없이도 CSV 스냅샷만으로 전체 시스템이 뜬다.
 - **forecast_api**: `data/csv`를 직접 읽어 피처를 만들고 저장된 모델(`models/saved/`, 세 대상 모두 LSTM. 못 읽으면 LightGBM)로 예측한다. 요청마다 재학습하지 않는다. 요청에 `weather_override`(예측 구간 기상 예보)가 있으면 수요 예측에 관측값 대신 쓴다.
-- **dispatch_api**: 급전 입력(수요·발전원별 출력·댐 저수율)은 `data/csv`를, 발전기·ESS·솔버 파라미터는 `config/`를 읽는다. 시나리오 기준 예측은 forecast_api를 REST로 부르고, 실패하면 `config/stochastic.yaml`의 `base_profile`로 폴백한다. forecast_api 를 부를 때 수요 예측 구간의 기상으로 Open-Meteo 전날(48시간 전) 예보를 받아 넘기고(`weather_forecast.py`, 기온 보정용 관측은 collector REST), 못 받으면 관측 기상으로 폴백한다. 연료비는 collector REST → 실패 시 CSV 순으로 읽는다. 기동 시 백그라운드 스레드가 Two-Stage 결과를 미리 계산해 `/latest`로 제공한다.
+- **dispatch_api**: 급전 입력(수요·발전원별 출력·댐 저수율)은 `data/csv`를, 발전기·ESS·솔버 파라미터는 `config/`를 읽는다. 시나리오 기준 예측은 forecast_api를 REST로 부르고, 실패하면 `config/stochastic.yaml`의 `base_profile`로 폴백한다. forecast_api 를 부를 때 수요 예측 구간의 기상으로 Open-Meteo 전날(48시간 전) 예보를 받아 넘기고(`weather_forecast.py`, 기온 보정용 관측은 collector REST), 못 받으면 관측 기상으로 폴백한다. 연료비는 collector REST → 실패 시 CSV 순으로 읽는다. 기준 예측의 계획일은 수요 데이터 기준이고, 실측이 늦는 태양광·풍력은 LightGBM + 전날 예보로 받는다. 기동 시와 1시간마다 백그라운드 스레드가 Two-Stage 결과를 미리 계산해 `/latest`로 제공한다.
 - **dashboard**: 설정 외의 모든 데이터를 세 서비스의 REST로 받는다. 응답이 없거나 아직 계약이 없는 패널은 목업으로 그리고 `목업` 태그를 단다.
 
 ## 실행 방법
@@ -122,8 +122,9 @@ docker-compose up --build
 - 2단계(Real-time): 시나리오별 출력과 부하차단
 - 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 최근 12개월 (365일) 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 오차는 그날을 학습하지 않은 월별 백테스트 모델 (forecast_api `models/backtest_lstm.py`) 로 잰다. 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
 - VSS = EEV − RP, `vss_pct` = VSS / EEV × 100
-- 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.1%): 계획일 2026-11-03 VSS 6.73%, 2026-11-04 VSS 10.96% (대시보드 VSS 타일). 날짜에 따라 달라질 수 있다
-- 대시보드 Two-Stage 탭의 발전원 조합 15개 비교는 `scripts/measure_vss_mix.py` 로 최신 계획일에 미리 계산한 `services/dashboard/vss_mix.json` 을 읽는다
+- 계획일: 수요 데이터 기준 (11시가 지나면 내일). 태양광·풍력 실측은 약 4주 늦게 들어와서, 태양광·풍력은 과거 발전량 없이 LightGBM + 전날 예보 기상으로 예측한다
+- 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.01%): 계획일 2026-12-03 VSS 11.19% (실시간). 이전 측정 11/3 6.73%, 11/4 10.96%. 날짜에 따라 달라진다
+- 대시보드 Two-Stage 탭의 발전원 조합 15개 비교는 dispatch_api 가 계획일이 바뀔 때마다 백그라운드로 계산해 `GET /api/v1/dispatch/stochastic/mix/latest` 로 내준다 (`vss_mix_compute.py`). 서버 결과가 없으면 저장소 스냅샷 `services/dashboard/vss_mix.json` (`scripts/measure_vss_mix.py`) 을 보여 준다
 - 정식화와 측정 기록은 [docs/formulation.md](docs/formulation.md) 7~9장
 
 ### 대시보드 (`services/dashboard`)
@@ -133,7 +134,7 @@ docker-compose up --build
 | 통합 관제 | 수요·공급·예비율 게이지와 알람(7% 미만 Warning, 5% 미만 Critical), Merit Order, 최적화 결과, 탄소 추이, ESS, 위기 시나리오(실측 하루 기준) |
 | 분석 상세 | 168h 예측·성능 지표, 최적화 상세, 분석 기간별 탄소·ESS, 위기 시나리오 게이지, 배출 내역 |
 | 시간대 데이터 | KPX 실측 믹스, 출력 히트맵, 시간대 상세표·CSV |
-| Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표). 시나리오 v4·최신 계획일로 미리 계산 (`scripts/measure_vss_mix.py`) |
+| Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표). 서버가 최신 계획일마다 계산 (`/dispatch/stochastic/mix/latest`), 없으면 스냅샷 |
 
 판정 기준·알람 임계값·목업 값은 `config/dashboard.yaml`에 있다.
 

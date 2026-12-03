@@ -121,13 +121,18 @@ precompute:
     unit: s
     source: 제한 없음 (null). request_defaults.time_limit 과 같은 이유
   mip_gap:
-    value: 0.001
+    value: 0.0001
     unit: ratio
-    source: formulation.md 3장 측정표와 같은 풀이 조건
+    source: >-
+      [근거] 0.1% 로 풀면 평균 계획(EV) 이 덜 최적인 해로 끝나 EEV·VSS 가 크게 흔들린다 (2026-12-03 계획일 12/3:
+      EV 0.02% 차이에 EEV 30억 차이, VSS 13.30% ↔ 11.19%). scripts/measure_vss_mix.py 와 같은 0.01% 로 둔다
+      (구분하려는 가장 작은 VSS 차이 0.1%p ÷ 10). VSS 를 맞추려는 값이 아니다 (D 결정 2026-12-03)
   refresh_interval:
-    value: 24
+    value: 1
     unit: h
-    source: "[가정] 하루 한 번 갱신"
+    source: >-
+      [가정] 1시간마다 다시 푼다 (1회 약 20초). 실시간 계획일은 결정 시각(전날 11시) 이 지나야 다음 날로
+      넘어가므로, 하루 한 번이면 서버를 켠 시각에 따라 하루 늦은 계획을 계속 보여 준다 (D 결정 2026-12-03)
   retry_interval:
     value: 5
     unit: min
@@ -135,6 +140,18 @@ precompute:
       [가정] 기준 예측이 base_profile 로 폴백한 결과면 이 간격으로 forecast_api 를 다시 불러 보고,
       응답이 오면 그때 다시 푼다. forecast_api 를 막 띄운 직후 첫 호출이 forecast.timeout(30초)에
       걸려 폴백한 적이 있다 (2026-11-12, 그때 VSS 2.21%)
+  mix_enabled:
+    value: true
+    unit: "-"
+    source: >-
+      발전원 조합 15개 VSS (대시보드 Two-Stage 탭) 도 서버가 푼다. VSS 타일의 기준 예측 계획일이 바뀔 때만
+      다시 푼다 (15 조합 x RP·EV·EEV·WS 로 5분쯤). false 면 대시보드는 vss_mix.json 스냅샷을 읽는다
+  mix_time_limit:
+    value: 120
+    unit: s
+    source: >-
+      [가정] 조합별 문제당 시간 제한 (scripts/measure_vss_mix.py 에 코드로 있던 값을 옮겼다). 공급 부족
+      조합도 20초 안에 끝났다 (2026-12-03 측정)
 
 # ── 시나리오 생성기 (scenarios.py, POST /scenarios) ───────────────────────────
 # forecast_api 의 Day-ahead 예측에서 출발해 수요만 흔든다. 태양광·풍력은 예측 그대로 (formulation.md 7절).
@@ -278,6 +295,20 @@ forecast:
     value: forecast
     unit: "-"
     source: "forecast (전날 기상 예보) / observed (관측값을 예보 대용, 이전 방식). D 결정 2026-12-02"
+  plan_day_basis:
+    value: demand
+    unit: "-"
+    source: >-
+      demand = 수요 데이터 기준 계획일 (보통 내일, 실시간). 태양광·풍력 실측(KPX 연료원별 거래량)은 약 4주 늦게
+      들어와서, all (세 target 공통 데이터 기준) 이면 계획일이 한 달 전이 된다. demand 면 태양광·풍력을
+      renewable_model + 전날 예보로 예측하고, 실패하면 all 로 폴백한다 (D 결정 2026-12-03)
+  renewable_model:
+    value: lightgbm
+    unit: "-"
+    source: >-
+      [근거] plan_day_basis=demand 일 때 태양광·풍력 모델. 과거 발전량을 쓰지 않는 direct LightGBM.
+      2026-12-03 비교 (계획일 9/28~11/4, 38일, 둘 다 전날 예보 기상): 태양광 nMAE 2.17% (LSTM + 실측 2.06%),
+      풍력 8.78% (LSTM + 실측 9.23%) — 실측 없이도 거의 같다
   weather_forecast_url:
     value: https://previous-runs-api.open-meteo.com/v1/forecast
     unit: "-"
@@ -332,6 +363,12 @@ forecast:
     value: [108, 165, 156, 146, 129, 136, 143]
     unit: "-"
     source: forecast_api 수요 일사량 = 이 태양광 7개 지점 평균 (data_client.SOLAR_STATIONS). 모두 좌표 있음
+  wind_stations:
+    value: [100, 216, 277, 185, 188, 252]
+    unit: "-"
+    source: >-
+      forecast_api 풍력 기상 = 이 6개 지점 풍속 (data_client.WIND_STATIONS). 216 태백·185 고산·188 성산은 좌표가
+      없어 예보 = 좌표 있는 풍력 지점 예보 평균 + temperature_offset_days 관측의 지점 차이 (시간대별)
   temperature_offset_days:
     value: 28
     unit: day

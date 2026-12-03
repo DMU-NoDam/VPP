@@ -63,6 +63,8 @@ class ForecastConfig:
     lead_h: int
     timeout_s: float
     weather_input: str  # "forecast" (전날 예보) / "observed" (forecast_api 기본, 관측값)
+    plan_day_basis: str  # "demand" (수요 데이터 기준, 실시간) / "all" (세 target 공통 데이터 기준)
+    renewable_model: str  # plan_day_basis=demand 일 때 태양광·풍력 모델 (과거 발전량을 안 쓰는 것)
 
     @property
     def steps(self) -> int:
@@ -78,6 +80,8 @@ def load_config(path: Path | None = None) -> ForecastConfig:
         lead_h=int(cfg_value(raw["lead"], "h")),
         timeout_s=float(cfg_value(raw["timeout"], "s")),
         weather_input=str(cfg_value(raw["weather_input"], "-")),
+        plan_day_basis=str(cfg_value(raw["plan_day_basis"], "-")),
+        renewable_model=str(cfg_value(raw["renewable_model"], "-")),
     )
 
 
@@ -109,11 +113,16 @@ def _to_kst(text: str) -> datetime:
 def fetch(
     end: datetime, cfg: ForecastConfig, targets: tuple[str, ...] = TARGETS,
     weather: str = "observed", model_asof: str | None = None,
+    model: str | None = None, start_at_end_date: bool = False,
+    weather_points: list[dict] | None = None,
 ) -> dict[str, TargetForecast]:
     """end 시각까지의 데이터로 targets 를 cfg.steps 시간 예측한다 (기본 세 target 모두).
 
-    weather 가 "forecast" 면 수요 예측 구간 기상으로 전날 예보를 넘긴다 (못 받으면
-    WeatherForecastError). "observed" 면 forecast_api 기본 (관측값을 예보 대용).
+    weather 가 "forecast" 면 예측 구간 기상으로 전날 예보를 넘긴다 (weather_points 가 있으면 그것,
+    없으면 받는다. 못 받거나 forecast_api 가 안 쓰면 WeatherForecastError). "observed" 면
+    forecast_api 기본 (관측값을 예보 대용).
+    model 은 forecast_api 모델 (None 이면 auto). start_at_end_date 는 데이터가 일찍 끝나도
+    end + 1h 부터 예측한다 (과거 값을 안 쓰는 direct 모델만, 실측이 늦는 태양광·풍력용).
     model_asof ("YYYY-MM", 수요만) 를 주면 forecast_api 의 그 달 백테스트 모델로 예측한다
     (v4 확률표용, scripts/build_scenario_v4.py). None 이면 서빙 모델.
     """
@@ -128,9 +137,15 @@ def fetch(
         raise ValueError(f"target 은 하나 또는 세 개 모두여야 한다: {targets}")
     if model_asof is not None:
         payload["model_asof"] = model_asof
-    if weather == "forecast" and "demand" in targets:
-        times = [end + h * HOUR for h in range(1, cfg.steps + 1)]
-        payload["weather_override"] = weather_forecast.weather_override(times, end)
+    if model is not None:
+        payload["model"] = model
+    if start_at_end_date:
+        payload["start_at_end_date"] = True
+    if weather == "forecast":
+        if weather_points is None:
+            times = [end + h * HOUR for h in range(1, cfg.steps + 1)]
+            weather_points = weather_forecast.weather_override(times, end)
+        payload["weather_override"] = weather_points
     elif weather not in ("forecast", "observed"):
         raise ValueError(f"weather 는 forecast / observed: {weather}")
     try:
@@ -138,9 +153,11 @@ def fetch(
     except (OSError, ValueError) as e:  # 연결 실패·타임아웃·HTTP 오류·JSON 아님
         raise ForecastUnavailableError(f"forecast_api 호출 실패: {e}") from e
     if "weather_override" in payload:
-        used = body.get("forecasts", {}).get("demand", {}).get("weather_input")
-        if used != "forecast":  # 옛 forecast_api 는 모르는 필드를 조용히 버린다
-            raise WeatherForecastError(f"forecast_api 가 예보 기상을 쓰지 않았다 ({used})")
+        for target in targets:
+            used = body.get("forecasts", {}).get(target, {}).get("weather_input")
+            if used != "forecast":  # 옛 forecast_api 는 모르는 필드를 조용히 버린다
+                raise WeatherForecastError(
+                    f"forecast_api 가 {target} 에 예보 기상을 쓰지 않았다 ({used})")
     out = {}
     try:
         for target in targets:
@@ -166,36 +183,38 @@ def decision_time(data_end: datetime, lead_h: int) -> datetime:
 
 
 def latest_base(now: datetime | None = None, cfg: ForecastConfig | None = None) -> ScenarioProfile:
-    """세 target 이 모두 있는 가장 최근 계획일의 기준 예측 + 90% 구간 반폭.
+    """가장 최근 계획일의 기준 예측 + 90% 구간 반폭. 못 만들면 ForecastUnavailableError.
 
-    못 만들면 ForecastUnavailableError.
+    plan_day_basis 가 demand 면 수요 데이터 기준 (보통 내일) 으로, 태양광·풍력은 과거 발전량 없이
+    renewable_model + 전날 예보 기상으로 예측한다 (태양광·풍력 실측은 약 4주 늦게 들어온다).
+    그게 안 되면 (예보·forecast_api 실패) 세 target 공통 데이터 기준으로 폴백한다.
     """
     cfg = cfg or load_config()
     now = (now or datetime.now(KST)).astimezone(KST).replace(minute=0, second=0, microsecond=0)
-    probe = fetch(now, cfg)
-    data_end = min(probe[t].times[0] for t in TARGETS) - HOUR  # 세 target 공통의 데이터 끝
-    issued = decision_time(data_end, cfg.lead_h)
-    start = issued + timedelta(hours=cfg.lead_h)
-    logger.info("Day-ahead 기준 예측: 데이터 %s 까지 → 계획일 %s (lead %dh)",
-                issued, start.date(), cfg.lead_h)
+    if cfg.plan_day_basis == "demand":
+        try:
+            return _realtime_base(now, cfg)
+        except (ForecastUnavailableError, WeatherForecastError) as e:
+            logger.warning("수요 기준 실시간 기준 예측을 못 만들어 세 target 공통 기준으로 "
+                           "한다: %s", e)
+    return _common_base(now, cfg)
 
-    weather = cfg.weather_input
-    try:
-        series = fetch(issued, cfg, weather=weather)
-    except WeatherForecastError as e:
-        logger.warning("기상 예보를 받지 못해 관측 기상으로 예측한다: %s", e)
-        weather = "observed"
-        series = fetch(issued, cfg, weather=weather)
+
+def _window(series: dict[str, TargetForecast], start: datetime, cfg: ForecastConfig) -> slice:
+    """issued + 1h 부터의 예측에서 계획일 0~23시 구간. 시각이 안 맞으면 ForecastUnavailableError."""
     first = cfg.lead_h - 1  # issued + 1h 가 0번째 → issued + lead 가 (lead - 1)번째
     window = slice(first, first + cfg.horizon_h)
     expected = [start + h * HOUR for h in range(cfg.horizon_h)]
-    for target in TARGETS:
-        if series[target].times[window] != expected:
-            got = series[target].times[first].isoformat()
+    for target, ser in series.items():
+        if ser.times[window] != expected:
+            got = ser.times[first].isoformat()
             raise ForecastUnavailableError(
-                f"{target} 예측 구간이 {start.isoformat()} 부터가 아니다 ({got})"
-            )
+                f"{target} 예측 구간이 {start.isoformat()} 부터가 아니다 ({got})")
+    return window
 
+
+def _profile(series: dict[str, TargetForecast], window: slice, start: datetime,
+             issued: datetime, weather: str, renewable_model: str) -> ScenarioProfile:
     def part(target: str, field: str, floor: bool = False) -> list[float]:
         values = getattr(series[target], field)[window]
         # 태양광·풍력의 음수 예측은 출력 0 으로 본다
@@ -212,7 +231,47 @@ def latest_base(now: datetime | None = None, cfg: ForecastConfig | None = None) 
         issued_at=issued,
         source="forecast_api",
         weather_input=weather,
+        renewable_model=renewable_model,
     )
+
+
+def _realtime_base(now: datetime, cfg: ForecastConfig) -> ScenarioProfile:
+    """수요 데이터 기준 계획일. 태양광·풍력은 실측 없이 renewable_model + 전날 예보."""
+    if cfg.weather_input != "forecast":
+        raise WeatherForecastError(
+            "실시간 기준은 태양광·풍력에 예보 기상이 필요하다 (weather_input)")
+    probe = fetch(now, cfg, targets=("demand",))
+    issued = decision_time(probe["demand"].times[0] - HOUR, cfg.lead_h)
+    start = issued + timedelta(hours=cfg.lead_h)
+    logger.info("Day-ahead 기준 예측 (수요 기준): 데이터 %s 까지 → 계획일 %s", issued, start.date())
+    points = weather_forecast.weather_override(
+        [issued + h * HOUR for h in range(1, cfg.steps + 1)], issued)
+    series = fetch(issued, cfg, targets=("demand",), weather="forecast", weather_points=points)
+    for target in ("solar", "wind"):
+        series |= fetch(issued, cfg, targets=(target,), weather="forecast", weather_points=points,
+                        model=cfg.renewable_model, start_at_end_date=True)
+    window = _window(series, start, cfg)
+    return _profile(series, window, start, issued, "forecast", cfg.renewable_model)
+
+
+def _common_base(now: datetime, cfg: ForecastConfig) -> ScenarioProfile:
+    """세 target 이 모두 있는 가장 최근 계획일 (태양광·풍력은 서빙 모델 = 과거 발전량 사용)."""
+    probe = fetch(now, cfg)
+    data_end = min(probe[t].times[0] for t in TARGETS) - HOUR  # 세 target 공통의 데이터 끝
+    issued = decision_time(data_end, cfg.lead_h)
+    start = issued + timedelta(hours=cfg.lead_h)
+    logger.info("Day-ahead 기준 예측: 데이터 %s 까지 → 계획일 %s (lead %dh)",
+                issued, start.date(), cfg.lead_h)
+
+    weather = cfg.weather_input
+    try:
+        series = fetch(issued, cfg, weather=weather)
+    except WeatherForecastError as e:
+        logger.warning("기상 예보를 받지 못해 관측 기상으로 예측한다: %s", e)
+        weather = "observed"
+        series = fetch(issued, cfg, weather=weather)
+    window = _window(series, start, cfg)
+    return _profile(series, window, start, issued, weather, "lstm")
 
 
 def cached_latest_base(now: datetime | None = None) -> ScenarioProfile:

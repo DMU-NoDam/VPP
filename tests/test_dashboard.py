@@ -900,6 +900,49 @@ def _two_stage_page_script() -> None:
     page_stochastic_test.render()
 
 
+def _page():
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import page_stochastic_test
+
+    return page_stochastic_test
+
+
+def _no_live(monkeypatch, live=None) -> None:
+    """dispatch_api 를 부르지 않게 서버 결과 조회를 바꿔 끼운다."""
+    monkeypatch.setattr(_page(), "fetch_live", lambda: live)
+
+
+def test_vss_mix_pick_source_prefers_server_result() -> None:
+    mix = _vss_mix()
+    snap = {"plan_day": "2026-11-04"}
+    live = {"state": "done", "computed_at": "2026-12-03T11:05:00+09:00",
+            "result": {"plan_day": "2026-12-04"}}
+    data, src = mix.pick_source(live, snap)
+    assert data["plan_day"] == "2026-12-04" and src["kind"] == "live" and src["state"] == "done"
+    # 서버가 새 계획일을 계산 중이어도 이전 결과가 있으면 그걸 보여 주고 상태를 알린다
+    data, src = mix.pick_source({**live, "state": "running"}, snap)
+    assert data["plan_day"] == "2026-12-04" and src["state"] == "running"
+    # 서버 결과가 없거나 (계산 전, 꺼짐) 응답이 없으면 저장소 스냅샷
+    for no in (None, {"state": "pending", "result": None}):
+        data, src = mix.pick_source(no, snap)
+        assert data is snap and src["kind"] == "snapshot"
+    assert mix.pick_source(None, None) == (None, {"kind": "snapshot"})
+
+
+def test_two_stage_page_shows_server_result(monkeypatch) -> None:
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    mix = _vss_mix()
+    st.cache_data.clear()
+    monkeypatch.setattr(mix, "load", lambda path=None: None)  # 스냅샷이 없어도
+    live = {"state": "done", "computed_at": "2026-12-03T11:05:00+09:00", "result": _mix_data()}
+    _no_live(monkeypatch, live)
+    at = AppTest.from_function(_two_stage_page_script, default_timeout=30).run()
+    assert not at.exception and not at.warning
+    assert any("서버" in c.value and "11:05" in c.value for c in at.caption)
+
+
 def test_two_stage_page_renders(monkeypatch) -> None:
     import streamlit as st
     from streamlit.testing.v1 import AppTest
@@ -907,6 +950,7 @@ def test_two_stage_page_renders(monkeypatch) -> None:
     mix = _vss_mix()
     st.cache_data.clear()
     monkeypatch.setattr(mix, "load", lambda path=None: _mix_data())
+    _no_live(monkeypatch)
     at = AppTest.from_function(_two_stage_page_script, default_timeout=30).run()
     assert not at.exception
     # 아이콘 붙은 expander 를 Streamlit 1.67 전 AppTest 는 status 로 분류한다
@@ -921,6 +965,7 @@ def test_two_stage_page_without_result_warns(monkeypatch) -> None:
     mix = _vss_mix()
     st.cache_data.clear()
     monkeypatch.setattr(mix, "load", lambda path=None: None)
+    _no_live(monkeypatch)
     at = AppTest.from_function(_two_stage_page_script, default_timeout=30).run()
     assert not at.exception
     assert at.warning and "vss_mix.json" in at.warning[0].value

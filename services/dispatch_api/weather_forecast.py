@@ -8,6 +8,10 @@ forecast_api 는 기본으로 예측 시각의 "관측" 기상을 예보 대용�
                     보정 = 결정 시각 이전 temperature_offset_days 일 관측의
                            (temperature_stations 평균 - 좌표 있는 지점 평균)   (collector REST)
     irradiance    = irradiance_stations 예보 일사량 평균 (W/m² → MJ/m², 1시간 합)
+    irradiance_{s}, wind_speed_{s}, wind_speed
+                  = 태양광·풍력 지점별 예보 (forecast_api 의 태양광·풍력 기상 컬럼 이름 그대로).
+                    좌표 없는 풍력 지점 = 좌표 있는 풍력 지점 예보 평균 + 보정
+                    (시간대별, 기온과 같은 방식)
 
 forecast_api 의 수요 기온은 13개 지점 평균인데 3곳은 좌표가 없어 예보를 못 받는다. 보정은 관측만
 써서 미래 정보가 없다. 숫자 파라미터는 config/stochastic.yaml 의 forecast 블록에서 읽는다.
@@ -52,6 +56,7 @@ class WeatherConfig:
     offset_days: int
     retries: int          # 예보 조회 시도 횟수 (시간 초과·연결 오류면 다시 시도)
     retry_wait_s: float   # 다시 시도하기 전 대기
+    wind_stations: tuple[int, ...]  # forecast_api 풍력 기상 지점 (좌표 없는 곳은 보정으로 채운다)
 
 
 def load_config(path: Path | None = None) -> WeatherConfig:
@@ -72,6 +77,7 @@ def load_config(path: Path | None = None) -> WeatherConfig:
         offset_days=int(cfg_value(raw["temperature_offset_days"], "day")),
         retries=int(cfg_value(raw["weather_forecast_retries"], "count")),
         retry_wait_s=float(cfg_value(raw["weather_forecast_retry_wait"], "s")),
+        wind_stations=tuple(int(s) for s in cfg_value(raw["wind_stations"], "-")),
     )
 
 
@@ -96,13 +102,14 @@ def fetch_forecast(first: datetime, last: datetime, cfg: WeatherConfig) -> pd.Da
 
     컬럼 (지점, temperature_c|irradiance), 인덱스 = tz 없는 KST 시각.
     """
-    temp, rad = (f"{v}_previous_day{cfg.lead_days}"
-                 for v in ("temperature_2m", "shortwave_radiation"))
+    temp, rad, wind = (f"{v}_previous_day{cfg.lead_days}"
+                       for v in ("temperature_2m", "shortwave_radiation", "wind_speed_10m"))
     ids = list(cfg.stations)
     body = _get_json(cfg.url, {
         "latitude": ",".join(str(cfg.stations[s][0]) for s in ids),
         "longitude": ",".join(str(cfg.stations[s][1]) for s in ids),
-        "hourly": f"{temp},{rad}",
+        "hourly": f"{temp},{rad},{wind}",
+        "wind_speed_unit": "ms",  # 기상청 관측과 같은 m/s
         "start_date": first.date().isoformat(), "end_date": last.date().isoformat(),
         "timezone": "Asia/Seoul",
     }, cfg)
@@ -116,14 +123,28 @@ def fetch_forecast(first: datetime, last: datetime, cfg: WeatherConfig) -> pd.Da
         frames[(sid, "temperature_c")] = pd.Series(hourly[temp], index=index, dtype=float)
         radiation = pd.Series(hourly[rad], index=index, dtype=float)
         frames[(sid, "irradiance")] = radiation * W_TO_MJ_PER_H
+        frames[(sid, "wind_speed")] = pd.Series(hourly[wind], index=index, dtype=float)
     return pd.DataFrame(frames)
 
 
 # ── 보정 (관측, collector) ────────────────────────────────────────────────────
 
 
-def temperature_offset(decision: datetime, cfg: WeatherConfig) -> pd.Series:
-    """시간대(0~23)별 (전 지점 평균 - 좌표 있는 지점 평균) 기온. 결정 시각 이전 관측만 쓴다."""
+def _hourly_offset(diff: pd.Series, what: str) -> pd.Series:
+    offset = diff.dropna().groupby(diff.dropna().index.hour).mean().reindex(range(24))
+    if offset.isna().any():
+        missing = list(offset[offset.isna()].index)
+        raise WeatherForecastError(f"{what} 보정값이 없는 시간대: {missing}")
+    return offset
+
+
+def observed_offsets(decision: datetime,
+                     cfg: WeatherConfig) -> tuple[pd.Series, dict[int, pd.Series]]:
+    """결정 시각 이전 관측으로 만든 시간대(0~23)별 보정값.
+
+    기온: (temperature_stations 평균 - 좌표 있는 지점 평균)
+    풍속: 좌표 없는 풍력 지점마다 (그 지점 - 좌표 있는 풍력 지점 평균)
+    """
     start = decision - timedelta(days=cfg.offset_days)
     url = os.getenv("COLLECTOR_URL", "http://collector:8000")
     try:
@@ -136,16 +157,23 @@ def temperature_offset(decision: datetime, cfg: WeatherConfig) -> pd.Series:
         raise WeatherForecastError("보정용 관측이 없다")
     df["observed_at"] = pd.to_datetime(df["observed_at"])
     df["station_id"] = df["station_id"].astype(int)
-    df["temperature_c"] = pd.to_numeric(df["temperature_c"], errors="coerce")
-    df = df[df["temperature_c"] > MIN_VALID_TEMP_C]
-    wide = df.pivot_table(index="observed_at", columns="station_id", values="temperature_c")
-    full = wide.reindex(columns=list(cfg.temperature_stations)).mean(axis=1)
-    known = wide.reindex(columns=[s for s in cfg.temperature_stations if s in cfg.stations])
-    diff = (full - known.mean(axis=1)).dropna()
-    offset = diff.groupby(diff.index.hour).mean().reindex(range(24))
-    if offset.isna().any():
-        raise WeatherForecastError(f"보정값이 없는 시간대: {list(offset[offset.isna()].index)}")
-    return offset
+    for col in ("temperature_c", "wind_speed_ms"):
+        df[col] = pd.to_numeric(df.get(col), errors="coerce")
+    # -99 결측 코드: 기온은 범위로, 풍속은 음수로 거른다
+    temp = df[df["temperature_c"] > MIN_VALID_TEMP_C].pivot_table(
+        index="observed_at", columns="station_id", values="temperature_c")
+    full = temp.reindex(columns=list(cfg.temperature_stations)).mean(axis=1)
+    known = temp.reindex(columns=[s for s in cfg.temperature_stations if s in cfg.stations])
+    temp_offset = _hourly_offset(full - known.mean(axis=1), "기온")
+
+    wind = df[df["wind_speed_ms"] >= 0].pivot_table(
+        index="observed_at", columns="station_id", values="wind_speed_ms")
+    known_w = wind.reindex(columns=[s for s in cfg.wind_stations if s in cfg.stations]).mean(axis=1)
+    wind_offsets = {
+        s: _hourly_offset(wind.reindex(columns=[s])[s] - known_w, f"풍속 {s}")
+        for s in cfg.wind_stations if s not in cfg.stations
+    }
+    return temp_offset, wind_offsets
 
 
 # ── 진입점 ───────────────────────────────────────────────────────────────────
@@ -153,19 +181,39 @@ def temperature_offset(decision: datetime, cfg: WeatherConfig) -> pd.Series:
 
 def weather_override(times: list[datetime], decision: datetime,
                      cfg: WeatherConfig | None = None) -> list[dict]:
-    """forecast_api weather_override (수요용 temperature_c·irradiance). times = tz 있는 KST 시각."""
+    """forecast_api weather_override. times = tz 있는 KST 시각.
+
+    수요용 temperature_c·irradiance 와
+    태양광·풍력용 지점별 irradiance_{s}·wind_speed_{s}·wind_speed.
+    """
     cfg = cfg or load_config()
     naive = [t.replace(tzinfo=None) for t in times]
+    hours = pd.DatetimeIndex(naive).hour
     forecast = fetch_forecast(naive[0], naive[-1], cfg).reindex(pd.DatetimeIndex(naive))
-    temp_ids = [s for s in cfg.temperature_stations if s in cfg.stations]
-    temp = forecast[[(s, "temperature_c") for s in temp_ids]].mean(axis=1, skipna=False)
-    irr = forecast[[(s, "irradiance") for s in cfg.irradiance_stations]].mean(axis=1, skipna=False)
-    if temp.isna().any() or irr.isna().any():
+    if forecast.isna().any().any():
         raise WeatherForecastError("예보에 빈 시각이 있다 (보관 기간 밖이거나 아직 없는 예보)")
-    offset = temperature_offset(decision.replace(tzinfo=None), cfg)
-    temp = temp + offset.reindex(temp.index.hour).to_numpy()
+    temp_offset, wind_offsets = observed_offsets(decision.replace(tzinfo=None), cfg)
+
+    temp_ids = [s for s in cfg.temperature_stations if s in cfg.stations]
+    cols: dict[str, pd.Series] = {
+        "temperature_c": forecast[[(s, "temperature_c") for s in temp_ids]].mean(axis=1)
+        + temp_offset.reindex(hours).to_numpy(),
+    }
+    for s in cfg.irradiance_stations:
+        cols[f"irradiance_{s}"] = forecast[(s, "irradiance")].clip(lower=0.0)
+    cols["irradiance"] = pd.concat([cols[f"irradiance_{s}"] for s in cfg.irradiance_stations],
+                                   axis=1).mean(axis=1)
+    known_w = [s for s in cfg.wind_stations if s in cfg.stations]
+    known_mean = forecast[[(s, "wind_speed") for s in known_w]].mean(axis=1)
+    for s in cfg.wind_stations:
+        if s in cfg.stations:
+            cols[f"wind_speed_{s}"] = forecast[(s, "wind_speed")]
+        else:
+            cols[f"wind_speed_{s}"] = (known_mean + wind_offsets[s].reindex(hours).to_numpy()
+                                       ).clip(lower=0.0)
+    cols["wind_speed"] = pd.concat([cols[f"wind_speed_{s}"] for s in cfg.wind_stations],
+                                   axis=1).mean(axis=1)
     return [
-        {"datetime": t.isoformat(), "temperature_c": round(float(c), 2),
-         "irradiance": round(max(float(r), 0.0), 4)}
-        for t, c, r in zip(times, temp, irr)
+        {"datetime": t.isoformat(), **{k: round(float(v.iloc[i]), 4) for k, v in cols.items()}}
+        for i, t in enumerate(times)
     ]

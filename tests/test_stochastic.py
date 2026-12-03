@@ -417,7 +417,8 @@ def test_precompute_repo_config_matches_measurement_table() -> None:
     cfg = _load("precompute").load_config()
     assert (cfg.reserve_ratio, cfg.reserve_mw) == (0.0, 700.0)
     assert cfg.shed_penalty_won_per_mwh == 3_093_000
-    assert (cfg.refresh_hours, cfg.retry_minutes) == (24, 5)
+    assert (cfg.refresh_hours, cfg.retry_minutes) == (1, 5)
+    assert cfg.mip_gap == 1e-4  # 0.1% 면 EV 가 흔들려 VSS 가 크게 바뀐다
 
 
 def test_precompute_compute_once_done_then_error_keeps_result(result, monkeypatch) -> None:
@@ -555,3 +556,73 @@ def test_api_uses_forecast_window_when_base_empty(result, monkeypatch) -> None:
     r = client.post("/api/v1/dispatch/stochastic", json=body)
     assert r.status_code == 200 and r.json()["base_source"] == "request"
     assert seen["start"].hour == 0 and seen["start"].utcoffset().total_seconds() == 9 * 3600
+
+
+# ── 발전원 조합별 VSS 미리 계산 (precompute.MixStore) ─────────────────────────
+
+
+def _mix_store(monkeypatch, enabled: bool = True):
+    precompute = _load("precompute")
+    cfg = dataclasses.replace(precompute.load_config(), enabled=True, mix_enabled=enabled)
+    calls = []
+
+    def measure(base, opts, n_combos=None, log=print, line=None):
+        calls.append((base.start, opts.mip_gap, opts.time_limit_s))
+        return {"plan_day": base.start.date().isoformat(), "rows": []}
+
+    monkeypatch.setattr(precompute.vss_mix_compute, "measure_base", measure)
+    return precompute, precompute.LatestStore(cfg), precompute.MixStore(cfg), calls
+
+
+def test_mix_computes_once_per_plan_day(result, monkeypatch) -> None:
+    precompute, store, mix, calls = _mix_store(monkeypatch)
+    base = sys.modules["scenarios"].DEFAULT_BASE.model_copy(update={
+        "source": "forecast_api", "start": datetime(2026, 12, 3, tzinfo=precompute.KST)})
+    store.set_done(result, datetime.now(precompute.KST), base)
+    assert precompute.compute_mix_if_needed(store, mix)
+    assert not precompute.compute_mix_if_needed(store, mix)  # 같은 계획일이면 다시 안 푼다
+    snap = mix.snapshot()
+    assert snap.state == "done" and snap.plan_day == "2026-12-03"
+    assert calls[0][1:] == (store.cfg.mip_gap, store.cfg.mix_time_limit_s)  # 타일과 같은 gap
+
+    store.set_done(result, datetime.now(precompute.KST),
+                   base.model_copy(update={"start": datetime(2026, 12, 4, tzinfo=precompute.KST)}))
+    assert precompute.compute_mix_if_needed(store, mix)  # 11시가 지나 계획일이 바뀌면 다시 푼다
+    assert mix.snapshot().plan_day == "2026-12-04" and len(calls) == 2
+
+
+def test_mix_skips_fallback_base_and_disabled(result, monkeypatch) -> None:
+    precompute, store, mix, calls = _mix_store(monkeypatch)
+    fallback = sys.modules["scenarios"].DEFAULT_BASE  # source="config"
+    store.set_done(result, datetime.now(precompute.KST), fallback)
+    assert not precompute.compute_mix_if_needed(store, mix) and calls == []
+
+    precompute, store, mix, calls = _mix_store(monkeypatch, enabled=False)
+    assert mix.snapshot().state == "disabled"
+
+
+def test_mix_error_keeps_previous_result(result, monkeypatch) -> None:
+    precompute, store, mix, _ = _mix_store(monkeypatch)
+    base = sys.modules["scenarios"].DEFAULT_BASE.model_copy(update={
+        "source": "forecast_api", "start": datetime(2026, 12, 3, tzinfo=precompute.KST)})
+    store.set_done(result, datetime.now(precompute.KST), base)
+    precompute.compute_mix_if_needed(store, mix)
+
+    def boom(*a, **k):
+        raise RuntimeError("HiGHS 실패")
+
+    monkeypatch.setattr(precompute.vss_mix_compute, "measure_base", boom)
+    store.set_done(result, datetime.now(precompute.KST),
+                   base.model_copy(update={"start": datetime(2026, 12, 4, tzinfo=precompute.KST)}))
+    assert not precompute.compute_mix_if_needed(store, mix)
+    snap = mix.snapshot()
+    assert snap.state == "error" and "HiGHS" in snap.error and snap.plan_day == "2026-12-03"
+
+
+def test_api_stochastic_mix_latest(monkeypatch) -> None:
+    monkeypatch.setenv("PRECOMPUTE_ENABLED", "false")
+    main = _load("main")
+    r = TestClient(main.app).get("/api/v1/dispatch/stochastic/mix/latest")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["state"] == "disabled" and data["result"] is None and data["plan_day"] is None

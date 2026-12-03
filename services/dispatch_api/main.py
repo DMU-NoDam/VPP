@@ -35,6 +35,7 @@ from shared.schemas import (
     ScenarioSetResponse,
     SolverOptions,
     StochasticLatest,
+    StochasticMixLatest,
     StochasticRequest,
     StochasticResponse,
 )
@@ -45,13 +46,14 @@ logging.basicConfig(level=logging.INFO)
 # config/stochastic.yaml 이 없으면 scenarios 를 불러올 때 이미 FileNotFoundError 로 멈춘다.
 # 숫자 파라미터를 코드 기본값으로 대신하지 않는다 (CLAUDE.md 규칙 1·3).
 _PRECOMPUTE = precompute.LatestStore(precompute.load_config())
+_MIX = precompute.MixStore(_PRECOMPUTE.cfg)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """서버가 뜰 때 VSS 미리 계산 스레드를 띄우고, 내려갈 때 멈춘다."""
     stop = threading.Event()
-    precompute.start_background(_PRECOMPUTE, stop)
+    precompute.start_background(_PRECOMPUTE, stop, _MIX)
     yield
     stop.set()
 
@@ -148,3 +150,9 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
 def dispatch_stochastic_latest() -> StochasticLatest:
     """서버가 미리 계산해 둔 마지막 Two-Stage 결과 (대시보드 VSS 타일용). 계산 조건 포함."""
     return _PRECOMPUTE.snapshot()
+
+
+@app.get(f"{API_PREFIX}/dispatch/stochastic/mix/latest", response_model=StochasticMixLatest)
+def dispatch_stochastic_mix_latest() -> StochasticMixLatest:
+    """서버가 계획일마다 계산해 둔 발전원 조합 15개 VSS (대시보드 Two-Stage 탭용)."""
+    return _MIX.snapshot()

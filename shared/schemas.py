@@ -106,6 +106,10 @@ class ScenarioProfile(BaseModel):
     source: str | None = None
     # 예측 구간 기상: "forecast" (전날 예보) / "observed" (관측값을 예보 대용 — 오차가 작게 잡힌다)
     weather_input: str | None = None
+    # 태양광·풍력 예측 모델: "lstm" (서빙 모델, 과거 발전량 사용) /
+    # "lightgbm" (실측 없이 예보 기상만,
+    # 수요 기준 실시간 계획일)
+    renewable_model: str | None = None
 
 
 class ScenarioRequest(BaseModel):
@@ -224,6 +228,20 @@ class StochasticLatest(BaseModel):
     time_limit_s: float | None  # None 이면 제한 없음
     mip_gap: float
     result: StochasticResponse | None = None
+    error: str | None = None
+
+
+class StochasticMixLatest(BaseModel):
+    """GET /dispatch/stochastic/mix/latest. 서버가 계획일마다 계산해 둔 발전원 조합 15개 VSS.
+
+    result 는 dispatch_api vss_mix_compute.measure_base 의 dict (대시보드 Two-Stage 탭이 읽는 모양,
+    docs/api_spec.md). state 는 StochasticLatest 와 같다 (running·error 여도 이전 result 는 남는다).
+    """
+
+    state: Literal["pending", "running", "done", "error", "disabled"]
+    computed_at: datetime | None = None
+    plan_day: str | None = None  # result 의 계획일 (YYYY-MM-DD)
+    result: dict | None = None
     error: str | None = None
 
 

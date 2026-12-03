@@ -22,7 +22,7 @@ def _load(name: str):
 
 fc = _load("forecast_client")
 CFG = fc.ForecastConfig(history_days=365, horizon_h=24, lead_h=13, timeout_s=1.0,
-                        weather_input="observed")
+                        weather_input="observed", plan_day_basis="all", renewable_model="lightgbm")
 VALUES = {"demand": 50000.0, "solar": -2.0, "wind": 300.0}
 MARGIN = {"demand": 4000.0, "solar": 500.0, "wind": 200.0}
 
@@ -124,7 +124,7 @@ def _echo_weather_api(seen: list, honor: bool = True):
         body = inner(payload, timeout_s)
         if honor:
             for t, f in body["forecasts"].items():
-                used = "weather_override" in payload and t == "demand"
+                used = "weather_override" in payload  # 지점별 예보가 다 있으면 세 target 모두 쓴다
                 f["weather_input"] = "forecast" if used else "observed"
         return body
 
@@ -182,3 +182,74 @@ def test_fetch_passes_model_asof(monkeypatch) -> None:
     fc.fetch(end, CFG, targets=("demand",), model_asof="2026-11")
     fc.fetch(end, CFG, targets=("demand",))
     assert seen[0]["model_asof"] == "2026-11" and "model_asof" not in seen[1]
+
+
+
+# ── 실시간 Day-ahead (plan_day_basis: demand) ────────────────────────────────
+
+
+def _realtime_api(seen: list, fail_target: str | None = None):
+    """수요는 오늘 오전까지, 태양광·풍력은 한 달 전까지 데이터가 있는 forecast_api.
+
+    start_at_end_date 면 데이터 끝과 상관없이 end_date + 1h 부터 예측하고, weather_override 를
+    받으면 그 target 의 weather_input 을 forecast 로 적는다.
+    """
+    ends = {"demand": datetime(2026, 12, 3, 12), "solar": datetime(2026, 11, 4, 23),
+            "wind": datetime(2026, 11, 4, 23)}
+
+    def post(payload, timeout_s):
+        seen.append(payload)
+        if fail_target and payload["target"] == fail_target:
+            raise OSError("HTTP Error 500")
+        end = datetime.fromisoformat(payload["end_date"])
+        out = {}
+        for t in fc.TARGETS:
+            first = (end if payload.get("start_at_end_date") else min(end, ends[t])) + fc.HOUR
+            out[t] = {"weather_input": "forecast" if "weather_override" in payload else "observed",
+                      "points": [
+                          {"datetime": (first + h * fc.HOUR).isoformat(), "predicted": VALUES[t],
+                           "lower_bound": max(VALUES[t] - MARGIN[t], 0.0),
+                           "upper_bound": VALUES[t] + MARGIN[t]}
+                          for h in range(payload["horizon_hours"])]}
+        return {"forecasts": out}
+
+    return post
+
+
+def test_realtime_base_plans_tomorrow_from_demand_data(monkeypatch) -> None:
+    """계획일은 수요 데이터 기준 (내일). 태양광·풍력은 실측 없이 LightGBM + 전날 예보로 받는다."""
+    from dataclasses import replace
+
+    seen, built = [], []
+
+    def override(times, decision):
+        built.append(decision)
+        return [{"datetime": t.isoformat(), "temperature_c": 5.0} for t in times]
+
+    monkeypatch.setattr(fc.weather_forecast, "weather_override", override)
+    monkeypatch.setattr(fc, "_post", _realtime_api(seen))
+    cfg = replace(CFG, weather_input="forecast", plan_day_basis="demand")
+    base = fc.latest_base(datetime(2026, 12, 3, 14, tzinfo=fc.KST), cfg)
+
+    assert base.issued_at == datetime(2026, 12, 3, 11, tzinfo=fc.KST)
+    assert base.start == datetime(2026, 12, 4, 0, tzinfo=fc.KST)  # 오늘 11시 결정 → 내일 계획
+    assert base.weather_input == "forecast" and base.renewable_model == "lightgbm"
+    renew = [p for p in seen if p["target"] in ("solar", "wind")]
+    assert {p["target"] for p in renew} == {"solar", "wind"}
+    assert all(p["model"] == "lightgbm" and p["start_at_end_date"] for p in renew)
+    assert all("weather_override" in p for p in renew)
+    assert built == [base.issued_at]  # 예보는 한 번만 받아 세 target 이 같이 쓴다
+
+
+def test_realtime_base_falls_back_to_common_basis(monkeypatch) -> None:
+    """태양광·풍력을 못 받으면 예전처럼 세 target 공통 데이터 기준 (계획일이 늦어진다)."""
+    from dataclasses import replace
+
+    seen = []
+    monkeypatch.setattr(fc.weather_forecast, "weather_override",
+                        lambda times, decision: [{"datetime": t.isoformat()} for t in times])
+    monkeypatch.setattr(fc, "_post", _realtime_api(seen, fail_target="wind"))
+    cfg = replace(CFG, weather_input="forecast", plan_day_basis="demand")
+    base = fc.latest_base(datetime(2026, 12, 3, 14, tzinfo=fc.KST), cfg)
+    assert base.start == datetime(2026, 11, 5, 0, tzinfo=fc.KST)  # 태양광·풍력 데이터 끝 기준
+    assert base.renewable_model == "lstm"

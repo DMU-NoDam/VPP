@@ -44,7 +44,8 @@
 | `model` | `"auto"` \| `"lightgbm"` \| `"lstm"` | X (기본 `auto`) | `auto`는 대상별로 기준을 통과한 모델 중 더 정확한 모델 (현재 세 대상 모두 LSTM). LSTM을 쓸 수 없으면 LightGBM으로 대체 |
 | `pi_method` | `"conformal"` \| `"quantile"` | X (기본 `conformal`) | 현재 conformal만 구현. `quantile`은 501 (`MODEL_NOT_IMPLEMENTED`) |
 | `model_asof` | string `YYYY-MM` | X | 그 달의 수요 **백테스트** LSTM 으로 예측 (`models/backtest_lstm.py`, 그 달 1일 전날 11시까지만 학습). `target: "demand"` 만 (아니면 422), 없는 달이면 500 (`MODEL_LOAD_ERROR`, 서빙 모델로 대체하지 않는다). 응답 `model_used` 는 `"lstm@YYYY-MM"`. v4 확률표 계산용 |
-| `weather_override` | `[{datetime, temperature_c?, irradiance?}]` | X | 예측 구간 기상 **예보** (수요 target 만). 준 시각·값은 관측값 대신 쓴다. `temperature_c` = 전국 13개 지점 평균 기온(℃), `irradiance` = 태양광 7개 지점 평균 일사량(MJ/m², 1시간 합). 비우면 지금처럼 관측값을 예보 대용으로 쓴다 |
+| `weather_override` | `[{datetime, temperature_c?, irradiance?, irradiance_{지점}?, wind_speed_{지점}?, wind_speed?}]` | X | 예측 구간 기상 **예보**. target 마다 그 target 의 기상 컬럼이 **모두** 있을 때만 관측값 대신 쓴다 — 수요: `temperature_c` (13개 지점 평균 ℃)·`irradiance` (태양광 7개 지점 평균 MJ/m²), 태양광: `irradiance_{108,165,156,146,129,136,143}`·`irradiance`, 풍력: `wind_speed_{100,216,277,185,188,252}`·`wind_speed` (m/s). 비우면 관측값을 예보 대용으로 쓴다 |
+| `start_at_end_date` | boolean | X (기본 `false`) | `true` 면 데이터가 `end_date` 전에 끝나도 `end_date` + 1h 부터 예측한다. 과거 값을 쓰지 않는 `model: "lightgbm"` 의 `solar`·`wind` 만 (아니면 422). 실측이 약 4주 늦는 태양광·풍력을 실시간 Day-ahead 로 예측할 때 쓴다 |
 
 ```json
 { "start_date": "2025-07-01", "end_date": "2026-11-08", "target": "all", "horizon_hours": 24 }
@@ -97,7 +98,7 @@
   (수요 배율 예: 3시 약 0.5, 12시 약 2.0). `pi_type: "horizon_hour"`, 파라미터 `horizon_scale`·`hour_scale`·`q`.
   LightGBM direct(태양광·풍력)는 "몇 시"별 margin(태양광은 밤에 거의 0). LSTM은 `saved/{target}_lstm_eval.json`.
 - 단위: `demand`·`solar`·`wind` 모두 MW (발전량은 `trading_by_fuel.trade_mwh` 1시간 거래량 = 평균 MW).
-- 태양광/풍력 예측은 `trading_by_fuel`의 마지막 시각 다음 시간부터 시작한다 (수요보다 데이터가 짧을 수 있음).
+- 태양광/풍력 예측은 `trading_by_fuel`의 마지막 시각 다음 시간부터 시작한다 (수요보다 데이터가 짧을 수 있음). `start_at_end_date: true` (LightGBM) 면 `end_date` 다음 시간부터.
 - 미래 기상(기온·일사량·풍속): 요청에 `weather_override` 가 있으면 수요의 그 시각·값은 그 예보를 쓴다. dispatch_api 의
   Day-ahead 경로는 Open-Meteo 전날(48시간 전) 예보로 채운다 (formulation.md 7.2). 없으면 (태양광·풍력은 항상) 해당 시각의
   관측값을 예보 대용으로 쓰고 (완벽한 예보 가정이라 오차가 작게 잡힌다), 관측값도 없으면 과거 시간대별 평균을 쓴다.
@@ -307,7 +308,11 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 
 - Day-ahead 조건: 계획일 D 의 0~23시를 전날 11시까지의 데이터로 예측한다 (`lead` 13h → 13~36시간 뒤).
   forecast_api 에 `end_date` = 결정 시각, `horizon_hours` = 36 으로 요청하고 뒤의 24시간을 쓴다.
-- 세 target 의 데이터 끝 시각이 다르면 세 target 이 모두 결정 시각까지 데이터가 있는 가장 최근 D 를 쓴다.
+- 계획일 D 는 **수요** 데이터가 결정 시각까지 있는 가장 최근 날이다 (`forecast.plan_day_basis: demand`, 11시가 지나면 내일).
+  태양광·풍력 실측은 약 4주 늦게 들어오므로, 태양광·풍력은 `model: "lightgbm"`, `start_at_end_date: true`, 지점별
+  `weather_override` (Open-Meteo 전날 예보) 로 과거 발전량 없이 예측한다. 이게 안 되면 세 target 이 모두 결정 시각까지
+  데이터가 있는 가장 최근 D (태양광·풍력은 서빙 LSTM) 로 폴백한다. `base.renewable_model` 에 어느 쪽인지 남는다
+  (`lightgbm` / `lstm`).
 - 태양광·풍력의 음수 예측은 0 으로 둔다. forecast_api 의 `wind` 는 풍력 단독이다.
 - forecast_api 를 쓸 수 없으면 `scenario_generator.base_profile` 로 폴백한다.
 - 🟨 `end_date` 에 시각(`"2026-09-27 11:00:00"`)을 넣는 것은 forecast_api 스키마 설명(YYYY-MM-DD)에 없는
@@ -482,9 +487,10 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 
 ## GET /api/v1/dispatch/stochastic/latest
 
-대시보드 VSS 타일용. dispatch_api 가 켜질 때와 `precompute.refresh_interval`(24h) 마다 백그라운드로 Two-Stage 를 한 번 풀어 두고,
-이 엔드포인트는 마지막 결과를 바로 돌려준다 (풀이 자체는 v4 로 10초 안팎). 계산 조건은 `config/stochastic.yaml` 의
-`precompute` 블록이다 (예비력 700MW, 시간 제한 없음, gap 0.1%). 시나리오는 `scenario_generator` 기본값 (v4, 10개 — 결과의 `scenario_generator` 에 실제로 쓴 생성기). 기준 예측은
+대시보드 VSS 타일용. dispatch_api 가 켜질 때와 `precompute.refresh_interval`(1h) 마다 백그라운드로 Two-Stage 를 한 번 풀어 두고,
+이 엔드포인트는 마지막 결과를 바로 돌려준다 (풀이 자체는 20초 안팎). 1시간마다 다시 풀어서 결정 시각(11시) 이 지나면
+다음 날 계획으로 넘어간다. 계산 조건은 `config/stochastic.yaml` 의
+`precompute` 블록이다 (예비력 700MW, 시간 제한 없음, gap 0.01% — 0.1% 면 EV 가 흔들려 VSS 가 2%p 넘게 바뀐 적이 있다). 시나리오는 `scenario_generator` 기본값 (v4, 10개 — 결과의 `scenario_generator` 에 실제로 쓴 생성기). 기준 예측은
 `/scenarios` 와 같이 forecast_api 에서 받고 (실패하면 `base_profile`), 계획 구간은 그 예측 구간이다
 (`result.start`, `result.base_source`). `base_profile` 로 폴백한 결과면 (`base_source: "config"`)
 `retry_interval`(5분)마다 forecast_api 를 다시 불러 보고, 응답이 오면 그때 다시 푼다. 환경변수 `PRECOMPUTE_ENABLED=false` 면 계산하지 않는다.
@@ -513,6 +519,45 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 }
 ```
 
-대시보드 Two-Stage 탭 (발전원 조합 15개 VSS 비교) 은 API 를 부르지 않는다. 조합마다 풀이가 오래 걸려
-`scripts/measure_vss_mix.py` 가 최신 계획일로 미리 계산한 `services/dashboard/vss_mix.json` 을 읽는다
-(`generator`, `generator_note`, `weather_input` 키에 계산 조건이 남는다). 기준 조합 (4개 전체) 값은 이 API 의 VSS 와 같다.
+## GET /api/v1/dispatch/stochastic/mix/latest
+
+대시보드 Two-Stage 탭 (발전원 조합 15개 VSS 비교) 용. 조합 15개 x RP·EV·EEV·WS 라 5분쯤 걸려서, 위
+`/latest` 계산과 같은 백그라운드 스레드가 **VSS 타일의 기준 예측 계획일이 바뀔 때만** 같은 기준 예측으로 푼다
+(`precompute.mix_enabled`, 문제당 시간 제한 `mix_time_limit` 120초, gap 은 `precompute.mip_gap`). 계산은
+`services/dispatch_api/vss_mix_compute.py`. 기준 조합 (4개 전체) 값은 `/latest` 의 VSS 와 같다.
+
+스키마: `shared/schemas.py` 의 `StochasticMixLatest`.
+
+| 필드 | 설명 |
+|---|---|
+| `state` | `pending` · `running` (새 계획일 계산 중, 이전 `result` 는 남는다) · `done` · `error` · `disabled` |
+| `computed_at` | 마지막으로 성공한 계산 시각 (KST) |
+| `plan_day` | `result` 의 계획일 (`YYYY-MM-DD`) |
+| `result` | 아래 모양의 dict. 아직 없으면 `null` |
+| `error` | 마지막 실패 메시지 |
+
+`result` (일부):
+
+```json
+{
+  "plan_day": "2026-12-03", "generator": "v4", "generator_note": null,
+  "weather_input": "forecast", "renewable_model": "lightgbm",
+  "start": "2026-12-03T00:00:00+09:00", "base_issued_at": "2026-12-02T11:00:00+09:00",
+  "groups": { "원자력": ["nuclear"], "석탄": ["bituminous_coal", "anthracite"], "LNG": ["lng"], "수력": ["hydro"] },
+  "group_capacity_mw": { "원자력": 20840.0, "...": "...", "태양광": 12000.0, "풍력": 8000.0 },
+  "base": { "demand_mw": ["..."], "solar_mw": ["..."], "wind_mw": ["..."] },
+  "scenarios": [ { "id": "U-1.37", "probability": 0.047, "demand_mw": ["..."] } ],
+  "rows": [
+    { "combo": ["원자력", "석탄", "LNG", "수력"], "capacity_mw": 110240.0, "short": false,
+      "status": "optimal", "vss_pct": 11.19, "bound_pct": 12.5, "shed_mwh": 14.0,
+      "rp_won": 108620000000.0, "eev_won": 122310000000.0, "ws_won": 107000000000.0,
+      "cost": { "...": "..." }, "plan": { "원자력": { "units": 4, "on": ["..."], "mw": ["..."] } },
+      "scenarios": [ { "id": "U-1.37", "probability": 0.047, "total_won": 0.0, "shed_mwh": 0.0 } ],
+      "error": null, "seconds": 21.7 }
+  ]
+}
+```
+
+`short` 는 조합 설비가 시나리오 최대 순수요보다 작은 경우 (VSS 가 정전 비용에서 나와 비교에서 뺀다).
+대시보드는 이 API 에 `result` 가 없거나 응답이 없으면 저장소 스냅샷 `services/dashboard/vss_mix.json`
+(`scripts/measure_vss_mix.py` 가 같은 함수로 만든다) 을 보여 주고 출처를 표시한다.

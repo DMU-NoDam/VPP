@@ -545,3 +545,65 @@ def test_api_model_asof_is_demand_only(client):
     r = client.post("/api/v1/forecast", json=_body(target="solar", model_asof="2026-02"))
     assert r.status_code == 422
     assert client.post("/api/v1/forecast", json=_body(model_asof="26-02")).status_code == 422
+
+
+def test_saved_lgbm_models_load_in_working_tree():
+    """저장된 LightGBM 모델 파일이 작업 폴더에서 그대로 읽힌다.
+
+    Windows git(core.autocrlf)이 *.txt 를 CRLF 로 바꾸면 LightGBM 이 "Model format error" 로
+    프로세스째 죽는다 (이미지는 작업 폴더를 복사해 만든다). 그래서 별도 프로세스에서 읽어 본다.
+    """
+    import subprocess
+
+    for t in ("demand", "solar", "wind"):
+        path = FORECAST_DIR / "models" / "saved" / f"{t}_lgbm.txt"
+        assert b"\r\n" not in path.read_bytes()[:4096], f"{path.name} 이 CRLF 다 (.gitattributes)"
+        code = f"import lightgbm as lgb; lgb.Booster(model_file={str(path)!r})"
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=120)
+        assert r.returncode == 0, f"{path.name} 을 못 읽는다"
+
+
+# --- 실시간 Day-ahead: 실측이 늦게 들어오는 태양광·풍력 (start_at_end_date, 지점별 예보) ---------
+
+
+def test_future_exog_can_start_after_data_end(raw):
+    """direct 모델은 과거 발전량을 안 쓰므로, 데이터가 끝난 뒤의 시각부터도 예측 표를 만든다."""
+    hist = raw["solar"].iloc[:-72]
+    start = hist["datetime"].max() + pd.Timedelta(hours=49)
+    exog = forecast_engine._future_exog("solar", hist, 24, future_start=start)
+    assert exog["datetime"].iloc[0] == start and len(exog) == 24
+
+
+def test_run_forecast_start_at_end_date_for_direct(saved_dir):
+    data_end = pd.Timestamp(START) + pd.Timedelta(days=N_DAYS) - pd.Timedelta(hours=1)
+    end = str(data_end + pd.Timedelta(days=2))  # 데이터보다 이틀 뒤가 결정 시각
+    res = forecast_engine.run_forecast("solar", START, end, 24, model_name="lightgbm",
+                                       start_at_end_date=True)
+    assert pd.Timestamp(res["points"][0]["datetime"]) == pd.Timestamp(end) + pd.Timedelta(hours=1)
+    with pytest.raises(ValueError):  # 과거 값이 필요한 모델 (수요 recursive, LSTM) 은 안 된다
+        forecast_engine.run_forecast("demand", START, end, 24, model_name="lightgbm",
+                                     start_at_end_date=True)
+
+
+def test_api_weather_override_per_station_for_renewables(client):
+    """지점별 예보를 모두 주면 태양광·풍력도 예보를 쓰고, 일부만 주면 관측을 쓴다."""
+    base = client.post("/api/v1/forecast", json=_body()).json()["forecasts"]
+    times = [p["datetime"] for p in base["solar"]["points"]]
+    sol = {f"irradiance_{s}": 0.0 for s in data_client.SOLAR_STATIONS} | {"irradiance": 0.0}
+    full = [{"datetime": t, **sol} for t in times]
+    got = client.post("/api/v1/forecast", json=_body(weather_override=full)).json()["forecasts"]
+    assert got["solar"]["weather_input"] == "forecast"
+    assert max(p["predicted"] for p in got["solar"]["points"]) < \
+        max(p["predicted"] for p in base["solar"]["points"])  # 일사량 0 이면 거의 안 나온다
+    assert got["demand"]["weather_input"] == "observed"  # 기온이 없으니 수요는 관측
+    part = [{"datetime": t, "irradiance": 0.0} for t in times]  # 지점별 값이 없다
+    got = client.post("/api/v1/forecast", json=_body(weather_override=part)).json()["forecasts"]
+    assert got["solar"]["weather_input"] == "observed"
+
+
+def test_api_start_at_end_date_needs_direct_model(client):
+    r = client.post("/api/v1/forecast", json=_body(target="solar", start_at_end_date=True))
+    assert r.status_code == 422  # model auto(LSTM) 는 과거 발전량이 필요하다
+    r = client.post("/api/v1/forecast",
+                    json=_body(target="solar", model="lightgbm", start_at_end_date=True))
+    assert r.status_code == 200

@@ -9,6 +9,7 @@ from datetime import datetime
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
+from data_client import weather_columns
 from forecast_engine import ModelLoadError, run_forecast
 from schemas import ForecastRequest, ForecastResponse
 
@@ -32,8 +33,12 @@ def forecast(req: ForecastRequest) -> ForecastResponse:
 
     forecasts = {}
     for target in targets:
-        # 수요만: 태양광의 "irradiance" 는 이름은 같지만 지점별 컬럼과 같이 쓰는 다른 입력이다
-        use = override if target == "demand" else None
+        # 그 target 의 기상 컬럼이 모두 있을 때만 예보를 쓴다
+        # (일부만 바꾸면 지점 값과 평균이 어긋난다)
+        need = weather_columns(target)
+        use = None
+        if override is not None and all(c in override and override[c].notna().all() for c in need):
+            use = override[need]
         try:
             forecasts[target] = run_forecast(
                 target=target,
@@ -44,6 +49,7 @@ def forecast(req: ForecastRequest) -> ForecastResponse:
                 pi_method=req.pi_method,
                 weather_override=use,
                 model_asof=req.model_asof,
+                start_at_end_date=req.start_at_end_date,
             )
             forecasts[target]["weather_input"] = "observed" if use is None else "forecast"
         except (FileNotFoundError, ModelLoadError) as e:
@@ -51,6 +57,8 @@ def forecast(req: ForecastRequest) -> ForecastResponse:
                 status_code=500,
                 detail={"result_code": "21", "result_msg": "MODEL_LOAD_ERROR", "detail": str(e)},
             ) from e
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
         except NotImplementedError as e:
             raise HTTPException(
                 status_code=501,
