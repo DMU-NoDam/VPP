@@ -110,6 +110,9 @@ class ScenarioProfile(BaseModel):
     # "lightgbm" (실측 없이 예보 기상만,
     # 수요 기준 실시간 계획일)
     renewable_model: str | None = None
+    # 계획일 시간별 전날 기온 예보 (℃, forecast_api 에 넣은 값). 예보를 못 받았으면 None.
+    # 시나리오 생성기 v4 가중치 확률의 기온 무게에 쓴다
+    temperature_c: list[float] | None = None
 
 
 class ScenarioRequest(BaseModel):
@@ -139,7 +142,10 @@ class ScenarioCheck(CheckItem):
 class ScenarioSetResponse(BaseModel):
     horizon_h: int
     generator: ScenarioGenerator      # 실제로 쓴 생성기 (v4 를 요청해도 폴백하면 v3)
-    generator_note: str | None = None  # 폴백했으면 그 이유
+    generator_note: str | None = None  # 폴백·경고 (여러 개면 "; " 로 잇는다)
+    # v4 확률 방식: "weighted" (계획일과 비슷한 날일수록 크게) / "uniform". v3 면 None
+    v4_probability: str | None = None
+    n_eff: float | None = None  # v4 weighted 의 유효 표본 수 (Σw)²/Σw²
     base: ScenarioProfile
     scenarios: list[ScenarioDetail]   # 수요가 낮은 쪽부터
     checks: list[ScenarioCheck]
@@ -210,6 +216,8 @@ class StochasticResponse(BaseModel):
     base_source: str | None = None
     # 시나리오 생성기: "v4" / "v3" (v4 를 못 써 폴백했을 때도) / "request" (요청이 scenarios 를 줌)
     scenario_generator: str | None = None
+    scenario_probability: str | None = None  # v4 확률 방식 (ScenarioSetResponse.v4_probability)
+    scenario_n_eff: float | None = None      # v4 weighted 의 유효 표본 수
 
 
 class StochasticLatest(BaseModel):

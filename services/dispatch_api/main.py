@@ -77,7 +77,10 @@ def create_scenarios(req: ScenarioRequest) -> ScenarioSetResponse:
     """
     if req.base is None:
         req = req.model_copy(update={"base": resolve_base()})
-    return generate(req)
+    try:
+        return generate(req)
+    except ValueError as e:  # v4 확률표에 빈 칸 (시나리오가 칸 수보다 적어진다)
+        raise HTTPException(422, str(e)) from e
 
 
 @app.post(f"{API_PREFIX}/dispatch/milp", response_model=MilpResponse)
@@ -109,6 +112,7 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
     start = req.start or today_start()
     scenarios = req.scenarios
     base_source = generator = "request"
+    probability = neff = None
     if scenarios is None:
         base = req.base or resolve_base()
         if req.base is None:
@@ -116,11 +120,15 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
             if base.start is not None:
                 start = base.start
         # 비운 generator·demand_steps·demand_step_pct 는 generate 가 config 값으로 채운다
-        gen = generate(ScenarioRequest(
-            generator=req.generator, demand_steps=req.demand_steps,
-            demand_step_pct=req.demand_step_pct, base=base,
-        ))
+        try:
+            gen = generate(ScenarioRequest(
+                generator=req.generator, demand_steps=req.demand_steps,
+                demand_step_pct=req.demand_step_pct, base=base,
+            ))
+        except ValueError as e:  # v4 확률표에 빈 칸
+            raise HTTPException(422, str(e)) from e
         scenarios, generator = gen.scenarios, gen.generator
+        probability, neff = gen.v4_probability, gen.n_eff
     if len({len(s.demand_mw) for s in scenarios}) != 1:
         raise HTTPException(422, "시나리오 길이가 서로 다르다")
     d = stochastic.load_request_defaults()
@@ -146,7 +154,9 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
         raise HTTPException(422, str(e)) from e
     except RuntimeError as e:
         raise HTTPException(500, str(e)) from e
-    return result.model_copy(update={"base_source": base_source, "scenario_generator": generator})
+    return result.model_copy(update={"base_source": base_source, "scenario_generator": generator,
+                                     "scenario_probability": probability,
+                                     "scenario_n_eff": neff})
 
 
 @app.get(f"{API_PREFIX}/dispatch/stochastic/latest", response_model=StochasticLatest)

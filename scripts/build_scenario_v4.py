@@ -11,9 +11,14 @@
                   먼저 forecast_api 폴더에서 models/backtest_lstm.py 로 모델을 만들어 둔다
     실제_t      : collector GET /data/power_demand, 5분 → 1시간 평균 (forecast_api 학습과 같다)
     u_day       = mean_t (실제_t - 예측_t) / m_t
+    기온        : 그날 예측에 넣은 전날 기온 예보의 D 0~23시 평균
+                  (weather_forecast.weather_override, 결정 시각 같음)
+    예측 피크   = max_t 예측_t (실측 피크가 아니다 — 계획일에는 예측만 안다)
 u_day 를 v4_bin_edges 로 나눈 칸마다
-    u_s = 칸에 든 u_day 의 평균,  확률 = 칸에 든 날 수 / 전체 날 수
+    u_s = 칸에 든 u_day 의 평균,  확률 = 칸에 든 날 수 / 전체 날 수   (균등 확률, uniform)
 를 config/{v4_table} 에 저장한다. 빈 칸이 있으면 저장하지 않고 멈춘다.
+가중치 확률 (v4_probability: weighted) 은 계획일마다 달라 생성기가 날별 u_day·기온·예측 피크로
+계산한다 (scenarios.py). 표에는 날별 값과 칸 경계만 있으면 된다.
 
 weather_input 이 observed 면 forecast_api 가 예측 시각의 관측 기상을 쓰므로 오차가 실제 Day-ahead
 보다 작게 잡힌다 (formulation.md 7.2).
@@ -21,6 +26,8 @@ weather_input 이 observed 면 forecast_api 가 예측 시각의 관측 기상�
 사용법 (레포 루트에서, collector·forecast_api 가 떠 있어야 한다):
     python scripts/build_scenario_v4.py            # 계산하고 저장
     python scripts/build_scenario_v4.py --dry-run  # 저장하지 않고 칸만 출력
+    python scripts/build_scenario_v4.py --add-features
+        # 저장된 표의 날마다 기온·예측 피크만 더한다 (예측을 다시 돌리지 않는다, 365일 15분쯤)
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ sys.path.insert(0, str(REPO_ROOT / "services" / "dispatch_api"))
 sys.path.insert(0, str(REPO_ROOT))
 
 import forecast_client  # noqa: E402
+import weather_forecast  # noqa: E402
 
 from loaders.data_loader import fetch_dataset, to_hourly  # noqa: E402
 from units import cfg_value, find_file, read_stochastic_yaml  # noqa: E402
@@ -115,6 +123,27 @@ def day_ahead_demand(day: date, cfg: forecast_client.ForecastConfig,
     return series.predicted[window], series.margin[window]
 
 
+def day_temperature(day: date, cfg: forecast_client.ForecastConfig) -> float:
+    """계획일 day 0~23시 전날 기온 예보 평균 (℃). day_ahead_demand 가 forecast_api 에 넣은 값과 같다
+    (같은 결정 시각, 같은 weather_override)."""
+    start = datetime(day.year, day.month, day.day, tzinfo=forecast_client.KST)
+    issued = start - timedelta(hours=cfg.lead_h)
+    points = weather_forecast.weather_override(
+        [start + timedelta(hours=h) for h in range(cfg.horizon_h)], issued)
+    return float(np.mean([p["temperature_c"] for p in points]))
+
+
+def add_day_features(table: dict, temperature_of) -> dict:
+    """표의 날마다 temperature_c (temperature_of(day), ℃) 와 predicted_peak_mw 를 더한다.
+
+    predicted_peak_mw = max(predicted_mw). u_day·예측은 바꾸지 않는다.
+    """
+    for d in table["days"]:
+        d["temperature_c"] = float(temperature_of(date.fromisoformat(d["day"])))
+        d["predicted_peak_mw"] = float(max(d["predicted_mw"]))
+    return table
+
+
 def actual_demand(day: date, collector_url: str) -> list[float]:
     """계획일 day 0~23시의 실측 수요 (MW, 1시간 평균). 빈 시간이 있으면 멈춘다."""
     rows = fetch_dataset(collector_url, "power_demand",
@@ -147,6 +176,7 @@ def build(dry_run: bool = False) -> dict:
         inside = float(np.mean(np.abs(np.subtract(act, pred)) <= np.asarray(margin)))
         records.append({"day": day.isoformat(), "u_day": u, "inside_ratio": inside,
                         "predicted_mw": pred, "margin_mw": margin, "actual_mw": act})
+        add_day_features({"days": records[-1:]}, lambda d: day_temperature(d, cfg))
         print(f"{day}  u_day {u:+.3f}  구간 안 {inside * 100:5.1f}%", flush=True)
         day += timedelta(days=1)
 
@@ -172,21 +202,51 @@ def build(dry_run: bool = False) -> dict:
         "days": records,
     }
     if not dry_run:
-        # stochastic.yaml 과 같은 폴더 (생성기도 같은 규칙으로 읽는다)
-        config_dir = find_file("STOCHASTIC_YAML", "config", "stochastic.yaml").parent
-        path = config_dir / cfg_value(raw["v4_table"], "-")
-        path.write_text(json.dumps(table, ensure_ascii=False, indent=1), encoding="utf-8")
-        print(f"\n저장: {path}")
+        save(table)
+    return table
+
+
+def table_path() -> Path:
+    """stochastic.yaml 과 같은 폴더의 v4 표 (생성기도 같은 규칙으로 읽는다)."""
+    raw = read_stochastic_yaml()["scenario_generator"]
+    config_dir = find_file("STOCHASTIC_YAML", "config", "stochastic.yaml").parent
+    return config_dir / cfg_value(raw["v4_table"], "-")
+
+
+def save(table: dict) -> None:
+    path = table_path()
+    path.write_text(json.dumps(table, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"\n저장: {path}")
+
+
+def add_features() -> dict:
+    """저장된 표에 날별 기온·예측 피크만 더해 다시 저장한다. 예측·u_day 는 그대로."""
+    cfg = forecast_client.load_config()
+    if cfg.weather_input != "forecast":
+        raise SystemExit("기온은 전날 예보로만 더한다 (config forecast.weather_input = forecast)")
+    table = json.loads(table_path().read_text(encoding="utf-8"))
+
+    def temperature(day: date) -> float:
+        value = day_temperature(day, cfg)
+        print(f"{day}  기온 {value:5.1f}℃", flush=True)
+        return value
+
+    save(add_day_features(table, temperature))
     return table
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="저장하지 않고 칸만 출력")
+    parser.add_argument("--add-features", action="store_true",
+                        help="저장된 표에 날별 기온·예측 피크만 더한다 (예측을 다시 돌리지 않는다)")
     args = parser.parse_args()
     # 로컬에서 docker compose 서비스를 부른다 (이미 정했으면 그대로)
     os.environ.setdefault("FORECAST_URL", "http://localhost:8001")
     os.environ.setdefault("COLLECTOR_URL", "http://localhost:8000")
+    if args.add_features:
+        add_features()
+        return 0
     try:
         build(args.dry_run)
     except EmptyBinError as e:

@@ -167,7 +167,9 @@ def compute_once(
             shed_penalty=cfg.shed_penalty_won_per_mwh,
             opts=SolverOptions(time_limit_s=cfg.time_limit_s, mip_gap=cfg.mip_gap),
             compute_ws=False,
-        ).model_copy(update={"base_source": base.source, "scenario_generator": gen.generator})
+        ).model_copy(update={"base_source": base.source, "scenario_generator": gen.generator,
+                             "scenario_probability": gen.v4_probability,
+                             "scenario_n_eff": gen.n_eff})
     except Exception as e:  # 스레드가 죽지 않게 모든 실패를 상태로 남긴다
         logger.exception("VSS 미리 계산 실패")
         store.set_error(f"{type(e).__name__}: {e}")

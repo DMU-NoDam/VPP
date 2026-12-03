@@ -153,6 +153,7 @@ def test_forecast_weather_is_sent_with_horizon_times(monkeypatch) -> None:
     assert decision == datetime(2026, 11, 2, 11, tzinfo=fc.KST)
     assert times[0] == decision + fc.HOUR and len(times) == CFG.steps  # 결정 시각 + 1h 부터 36시간
     assert len(seen[-1]["weather_override"]) == CFG.steps
+    assert base.temperature_c == [10.0] * CFG.horizon_h  # 시나리오 v4 기온 무게용
 
 
 @pytest.mark.parametrize("honor", [True, False], ids=["no-forecast", "old-forecast-api"])
@@ -173,6 +174,7 @@ def test_forecast_weather_falls_back_to_observed(monkeypatch, honor) -> None:
                           replace(CFG, weather_input="forecast"))
     assert base.weather_input == "observed"
     assert "weather_override" not in seen[-1]
+    assert base.temperature_c is None  # 전날 예보 기온이 없다
 
 
 def test_fetch_passes_model_asof(monkeypatch) -> None:
@@ -226,7 +228,8 @@ def test_realtime_base_plans_tomorrow_from_demand_data(monkeypatch) -> None:
 
     def override(times, decision):
         built.append(decision)
-        return [{"datetime": t.isoformat(), "temperature_c": 5.0} for t in times]
+        return [{"datetime": t.isoformat(), "temperature_c": t.day * 100.0 + t.hour}
+                for t in times]
 
     monkeypatch.setattr(fc.weather_forecast, "weather_override", override)
     monkeypatch.setattr(fc, "_post", _realtime_api(seen))
@@ -241,6 +244,7 @@ def test_realtime_base_plans_tomorrow_from_demand_data(monkeypatch) -> None:
     assert all(p["model"] == "lightgbm" and p["start_at_end_date"] for p in renew)
     assert all("weather_override" in p for p in renew)
     assert built == [base.issued_at]  # 예보는 한 번만 받아 세 target 이 같이 쓴다
+    assert base.temperature_c == [400.0 + h for h in range(24)]  # 계획일 12/4 0~23시
 
 
 def test_realtime_base_falls_back_to_common_basis(monkeypatch) -> None:

@@ -281,8 +281,12 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 - **v4 (기본)**: 수요_t = 예측_t + u_s x m_t (m_t = forecast_api 90% 구간 반폭). u_s 와 확률은 최근 12개월
   (계획일 2025-12-01 ~ 2026-11-30, 365일) 의 예측 오차 u_day = mean_t (실제 − 예측) / m_t 를 10칸 (0.25 간격) 으로 나눈 표
   (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`) 에서 읽는다. 오차는 월별 백테스트 모델 (`model_asof`) 과
-  전날 기상 예보로 잰다 (모델이 학습하지 않은 날). 시나리오 10개, 확률 0.047 ~ 0.153.
+  전날 기상 예보로 잰다 (모델이 학습하지 않은 날). 시나리오 10개.
+  확률은 기본이 **가중치** (`scenario_generator.v4_probability: weighted`): 계획일 (`base.start`) 과 달·일이 가까운 날일수록
+  크게 센다 (폭 `v4_weight_s_day` 30일, 기온·수요 무게는 config 로 켤 수 있고 기본은 끔). 칸 확률 = 칸 무게 합 / 전체 무게 합,
+  u_s = 칸 안 u_day 의 무게 가중 평균. `uniform` 이면 365일 같은 무게 (확률 0.047 ~ 0.153). formulation.md 7.3.1.
   **기준 예측에 m_t 가 없으면 (`base_profile` 폴백, 구간 없는 `base`) v3 로 폴백**하고 `generator_note` 에 이유를 적는다.
+  `base.start` 가 없으면 가중치를 잴 수 없어 균등으로 하고 `generator_note` 에 적는다.
 - **v3**: 수요 x (1 ± `demand_step_pct` x k / 100), k = 1..`demand_steps`, 확률 균등.
 
 모든 필드를 비울 수 있고(`{}` 만 보내도 된다), 비운 필드는 `config/stochastic.yaml` 의 `scenario_generator`
@@ -320,7 +324,11 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 
 응답의 `base` 에 쓴 기준 예측이 그대로 실린다: `source` (`forecast_api` / `config`), `start` (계획 첫 시각),
 `issued_at` (예측에 쓴 데이터의 마지막 시각), `*_margin_mw` (90% 구간 반폭. v4 는 `demand_margin_mw` 를 쓴다.
-config 면 `null`). `generator` 는 실제로 쓴 생성기, `generator_note` 는 폴백했을 때의 이유다.
+config 면 `null`), `temperature_c` (계획일 시간별 전날 기온 예보, ℃. 예보를 못 받았으면 `null`).
+`generator` 는 실제로 쓴 생성기, `generator_note` 는 폴백·경고 (여러 개면 `; ` 로 잇는다).
+`v4_probability` 는 v4 확률 방식 (`weighted` / `uniform`, v3 면 `null`), `n_eff` 는 가중치일 때 유효 표본 수
+(Σw)²/Σw² — `check_min_n_eff` (30) 아래면 `generator_note` 와 `checks` (`유효 표본 수 ≥ 30`) 에 경고한다.
+v4 칸 하나라도 무게 합이 0 이면 (그 칸에 과거 날이 없음, 시나리오가 10개보다 적어진다) 422 와 이유를 돌려준다.
 
 `base.weather_input` 은 수요 예측 구간 기상이다. `forecast` = Open-Meteo 전날(48시간 전) 예보를 forecast_api 에 넘김
 (`config/stochastic.yaml` forecast.weather_input), `observed` = 예보를 못 받아 관측값을 예보 대용으로 씀 (계획일 날씨를
@@ -331,7 +339,7 @@ config 면 `null`). `generator` 는 실제로 쓴 생성기, `generator_note` �
 ```json
 {
   "horizon_h": 24,
-  "generator": "v4", "generator_note": null,
+  "generator": "v4", "generator_note": null, "v4_probability": "weighted", "n_eff": 75.2,
   "base": { "demand_mw": [58471.2, 56333.8], "solar_mw": [0.0, 0.0], "wind_mw": [408.4, 402.0],
             "demand_margin_mw": [1857.2, 1831.7], "solar_margin_mw": [42.1, 38.9],
             "wind_margin_mw": [264.9, 294.0],
@@ -441,6 +449,7 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 | `start` | 실제로 쓴 계획 시작 시각 (forecast_api 예측을 쓰면 예측 구간의 시작) |
 | `base_source` | 시나리오의 기준 예측 출처. `forecast_api` / `config` (`base_profile` 폴백) / `request` (요청이 `scenarios` 나 `base` 를 줌) |
 | `scenario_generator` | 쓴 시나리오 생성기. `v4` / `v3` (요청했거나 폴백) / `request` (요청이 `scenarios` 를 줌) |
+| `scenario_probability`, `scenario_n_eff` | v4 확률 방식 (`weighted` / `uniform`) 과 가중치일 때의 유효 표본 수. v3·`request` 면 `null` |
 
 오류:
 

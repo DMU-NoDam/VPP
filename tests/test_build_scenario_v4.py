@@ -54,6 +54,17 @@ def test_model_asof_by_config() -> None:
         v4.model_asof(date(2026, 3, 1), "other")
 
 
+def test_add_day_features_adds_temperature_and_predicted_peak() -> None:
+    """예측은 다시 돌리지 않고 날마다 전날 기온 예보 일평균과 예측 피크만 더한다."""
+    table = {"days": [{"day": "2026-01-01", "u_day": 0.3, "predicted_mw": [1.0, 5.0, 2.0]},
+                      {"day": "2026-01-02", "u_day": -0.1, "predicted_mw": [4.0, 3.0, 1.0]}]}
+    out = v4.add_day_features(table, lambda day: {"2026-01-01": -2.5, "2026-01-02": 3.0}[
+        day.isoformat()])
+    assert [d["temperature_c"] for d in out["days"]] == [-2.5, 3.0]
+    assert [d["predicted_peak_mw"] for d in out["days"]] == [5.0, 4.0]
+    assert [d["u_day"] for d in out["days"]] == [0.3, -0.1]
+
+
 def test_saved_table_matches_config() -> None:
     """저장된 표가 지금 config 의 경계·기간으로 만든 것인지 (config 만 바꾸고 다시 안 만든 경우)."""
     import sys
@@ -71,6 +82,10 @@ def test_saved_table_matches_config() -> None:
     assert len(table["bins"]) == len(table["bin_edges"]) + 1
     assert sum(b["n_days"] for b in table["bins"]) == table["n_days"] == len(table["days"])
     assert sum(b["probability"] for b in table["bins"]) == pytest.approx(1.0)
+    # 가중치 확률용 날별 값 (기온은 전날 예보 일평균, 피크는 실측이 아닌 예측)
+    for d in table["days"]:
+        assert isinstance(d["temperature_c"], float)
+        assert d["predicted_peak_mw"] == max(d["predicted_mw"])
     # 칸 평균이 칸 안에 있다
     for b in table["bins"]:
         assert (b["lower"] is None or b["u_s"] >= b["lower"])

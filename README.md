@@ -122,7 +122,7 @@ docker-compose up --build
 - Pyomo + HiGHS
 - 1단계(Day-ahead): 시나리오와 무관한 발전기 기동/정지 결정
 - 2단계(Real-time): 시나리오별 출력과 부하차단
-- 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 최근 12개월 (365일) 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 오차는 그날을 학습하지 않은 월별 백테스트 모델 (forecast_api `models/backtest_lstm.py`) 로 잰다. 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
+- 시나리오 (v4): forecast_api Day-ahead 예측의 수요만 "예측 + u x 90% 구간 반폭" 으로 흔든 10개. u 와 확률은 최근 12개월 (365일) 예측 오차를 10칸으로 나눈 표 (`config/scenario_v4.json`, `scripts/build_scenario_v4.py`). 오차는 그날을 학습하지 않은 월별 백테스트 모델 (forecast_api `models/backtest_lstm.py`) 로 잰다. 수요 예측 구간 기상은 Open-Meteo 전날(48시간 전) 예보 (`weather_forecast.py`, forecast_api `weather_override`). 칸 확률은 계획일과 달·일이 가까운 날일수록 크게 센 가중치 (폭 30일, 유효 표본 수 30 미만이면 경고, `v4_probability: uniform` 이면 365일 같은 무게). 태양광·풍력은 예측 그대로, 무작위 없음. 구간이 없으면 이전 방식 v3 (수요 ±2~10%, 균등 확률) 로 폴백
 - VSS = EEV − RP, `vss_pct` = VSS / EEV × 100
 - 계획일: 수요 데이터 기준 (11시가 지나면 내일). 태양광·풍력 실측은 약 4주 늦게 들어와서, 태양광·풍력은 과거 발전량 없이 LightGBM + 전날 예보 기상으로 예측한다
 - 결과 (precompute 조건: 예비력 700MW, 부하차단 3,093원/kWh, gap 0.01%): 계획일 2026-12-03 VSS 11.19% (실시간). 이전 측정 11/3 6.73%, 11/4 10.96%. 날짜에 따라 달라진다

@@ -193,6 +193,8 @@ def measure_base(base: ScenarioProfile, opts: SolverOptions, n_combos: int | Non
         "plan_day": base.start.date().isoformat(),
         "generator": gen.generator,
         "generator_note": gen.generator_note,
+        "v4_probability": gen.v4_probability,
+        "n_eff": gen.n_eff,
         "weather_input": base.weather_input,
         "renewable_model": base.renewable_model,
         "start": base.start.isoformat(),

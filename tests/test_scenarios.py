@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -49,8 +50,14 @@ def result():
     return scenarios.generate(ScenarioRequest(generator="v3", base=FORECAST_BASE))
 
 
-@pytest.fixture(scope="module")
-def v4():
+@pytest.fixture
+def uniform(monkeypatch):
+    """v4 균등 확률 (지금까지 방식: 확률표의 bins 그대로)."""
+    monkeypatch.setitem(scenarios.CFG, "v4_probability", "uniform")
+
+
+@pytest.fixture
+def v4(uniform):
     return scenarios.generate(ScenarioRequest(base=FORECAST_BASE))
 
 
@@ -90,7 +97,7 @@ def test_labels_and_peaks(result) -> None:
     assert peaks == sorted(peaks)  # 수요가 낮은 쪽부터
 
 
-def test_same_input_same_result() -> None:
+def test_same_input_same_result(uniform) -> None:
     for gen in ("v3", "v4"):
         req = ScenarioRequest(generator=gen, base=FORECAST_BASE)
         assert scenarios.generate(req) == scenarios.generate(req)
@@ -182,7 +189,8 @@ def test_endpoint() -> None:
     assert body["base"]["source"] == "config"  # forecast_api 가 없으면 폴백
     assert body["generator"] == "v3"  # base_profile 에는 m_t 가 없어 v4 → v3
     assert all(c["ok"] for c in body["checks"])
-    assert set(body) == {"horizon_h", "generator", "generator_note", "base", "scenarios", "checks"}
+    assert set(body) == {"horizon_h", "generator", "generator_note", "v4_probability", "n_eff",
+                         "base", "scenarios", "checks"}
 
     res = client.post("/api/v1/scenarios", json={"base": FORECAST_BASE.model_dump(mode="json")})
     assert res.json()["generator"] == "v4"
@@ -200,3 +208,135 @@ def test_empty_request_uses_config_defaults() -> None:
     full = scenarios.with_defaults(ScenarioRequest())
     for field in scenarios.REQUEST_FIELDS:
         assert getattr(full, field) == scenarios.CFG[field]
+
+
+# ── v4 가중치 확률 (계획일과 비슷한 날일수록 크게) ──────────────────────────────
+
+KST = timezone(timedelta(hours=9))
+EDGES = [-0.5, 0.0, 0.5]  # 4칸
+
+
+def _day(day: str, u: float, temp: float = 10.0, peak: float = 70000.0) -> dict:
+    return {"day": day, "u_day": u, "temperature_c": temp, "predicted_peak_mw": peak}
+
+
+def _table(days: list[dict]) -> dict:
+    return {"bin_edges": EDGES, "days": days, "weather_input": "forecast", "bins": []}
+
+
+@pytest.fixture
+def weighted(monkeypatch):
+    """가중치 방식 + 작은 표. 각 테스트가 _table 로 days 를 바꾼다."""
+    def use(days, s_day=30.0, s_temp=None, s_peak=None):
+        monkeypatch.setitem(scenarios.CFG, "v4_probability", "weighted")
+        monkeypatch.setitem(scenarios.CFG, "v4_table", _table(days))
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_day", s_day)
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_temp", s_temp)
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_peak", s_peak)
+    return use
+
+
+def _base(day: date, temp: float | None = None) -> ScenarioProfile:
+    start = datetime(day.year, day.month, day.day, tzinfo=KST)
+    return FORECAST_BASE.model_copy(update={
+        "start": start, "temperature_c": None if temp is None else [temp] * H})
+
+
+def test_day_distance_ignores_year_and_wraps() -> None:
+    assert scenarios.day_distance(date(2026, 12, 31), date(2026, 1, 1)) == 1
+    assert scenarios.day_distance(date(2025, 12, 4), date(2026, 12, 4)) == 0
+    assert scenarios.day_distance(date(2026, 1, 1), date(2026, 7, 2)) == 182
+
+
+def test_weights_multiply_three_gaussians() -> None:
+    days = [_day("2026-01-01", 0.0, temp=7.0, peak=72000.0)]
+    w = scenarios.v4_weights(days, date(2026, 1, 31), temp=4.0, peak=70000.0,
+                             s_day=30.0, s_temp=3.0, s_peak=4000.0)
+    assert w[0] == pytest.approx(np.exp(-1.0) * np.exp(-1.0) * np.exp(-0.25))
+    # 끈 항 (None) 은 곱하지 않는다
+    assert scenarios.v4_weights(days, date(2026, 1, 1), temp=None, peak=0.0,
+                                s_day=30.0, s_temp=None, s_peak=None)[0] == 1.0
+
+
+def test_weighted_probability_is_weight_share_and_u_is_weighted_mean(weighted) -> None:
+    # 계획일 1/1: 같은 날짜(무게 1) 두 날과 30일 떨어진 날(무게 e^-1) 하나
+    days = [_day("2026-01-01", -0.8), _day("2025-01-01", 0.2), _day("2026-01-31", 0.3),
+            _day("2025-12-31", 0.9), _day("2026-01-02", -0.2)]
+    weighted(days)
+    w = np.array([1.0, 1.0, np.exp(-1.0), np.exp(-(1 / 30) ** 2), np.exp(-(1 / 30) ** 2)])
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2027, 1, 1))))
+    assert gen.generator == "v4" and gen.v4_probability == "weighted"
+    probs = [s.probability for s in gen.scenarios]
+    assert probs == pytest.approx([w[0], w[4], w[1] + w[2], w[3]] / w.sum())
+    u_mid = (0.2 * w[1] + 0.3 * w[2]) / (w[1] + w[2])
+    assert gen.scenarios[2].scenario_id == scenarios.u_id(u_mid)
+    assert gen.n_eff == pytest.approx(w.sum() ** 2 / (w ** 2).sum())
+
+
+def test_low_n_eff_warns(weighted) -> None:
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2, 0.9)])
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+    assert gen.n_eff == pytest.approx(4.0)
+    assert "n_eff" in gen.generator_note
+    check = next(c for c in gen.checks if c.name.startswith("유효 표본 수"))
+    assert not check.ok and check.detail.startswith("4.0")
+
+
+def test_bin_without_weight_stops(weighted) -> None:
+    """칸에 날이 없으면 (무게 합 0) 시나리오가 10개보다 적어지므로 멈춘다."""
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2)])  # 위 칸 [0.5, ∞) 이 빈다
+    with pytest.raises(ValueError, match="빈 칸"):
+        scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+
+
+def test_temperature_term_needs_plan_day_temperature(weighted) -> None:
+    days = [_day("2026-01-01", u, temp=t) for u, t in ((-0.8, 0.0), (-0.2, 5.0), (0.2, 10.0),
+                                                         (0.9, 15.0))]
+    weighted(days, s_temp=3.0)
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1), temp=0.0)))
+    assert gen.scenarios[0].probability > 0.9  # 기온 0℃ 인 날만 크게 센다
+    # 계획일 기온이 없으면 (관측 기상 폴백) 기온 항을 빼고 알린다
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+    assert [s.probability for s in gen.scenarios] == pytest.approx([0.25] * 4)
+    assert "기온" in gen.generator_note
+
+
+def test_peak_term_uses_predicted_peak(weighted) -> None:
+    days = [_day("2026-01-01", u, peak=p) for u, p in ((-0.8, 60000.0), (-0.2, 70000.0),
+                                                         (0.2, 80000.0), (0.9, 90000.0))]
+    weighted(days, s_peak=4000.0)
+    base = _base(date(2026, 1, 1)).model_copy(update={"demand_mw": [90000.0] * H})
+    gen = scenarios.generate(ScenarioRequest(base=base))
+    assert gen.scenarios[-1].probability > 0.9
+
+
+def test_weighted_without_plan_day_falls_back_to_uniform(weighted) -> None:
+    """계획일을 모르면 (start 없음) 시기 거리를 잴 수 없어 균등 확률로 하고 알린다."""
+    days = [_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2, 0.9)]
+    weighted(days)
+    table = scenarios.CFG["v4_table"]
+    table["bins"] = scenarios.uniform_bins(days, EDGES)
+    gen = scenarios.generate(ScenarioRequest(base=FORECAST_BASE))
+    assert gen.v4_probability == "uniform" and "계획일" in gen.generator_note
+    assert [s.probability for s in gen.scenarios] == pytest.approx([0.25] * 4)
+
+
+def test_endpoint_empty_bin_is_422(weighted) -> None:
+    """빈 칸으로 멈추면 API 는 422 와 이유를 돌려준다 (서버 오류 500 이 아니라)."""
+    from fastapi.testclient import TestClient
+
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2)])
+    client = TestClient(_load("main").app)
+    body = {"base": _base(date(2026, 1, 1)).model_dump(mode="json")}
+    res = client.post("/api/v1/scenarios", json=body)
+    assert res.status_code == 422 and "빈 칸" in res.json()["detail"]
+    res = client.post("/api/v1/dispatch/stochastic", json=body)
+    assert res.status_code == 422 and "빈 칸" in res.json()["detail"]
+
+
+def test_repo_config_uses_weighted_time_only() -> None:
+    cfg = scenarios.load_generator_config()
+    assert cfg["v4_probability"] == "weighted"
+    assert cfg["v4_weight_s_day"] == 30.0
+    assert cfg["v4_weight_s_temp"] is None and cfg["v4_weight_s_peak"] is None
+    assert cfg["check_min_n_eff"] == 30

@@ -32,11 +32,14 @@ def _base(demand=100.0, solar=10.0, wind=5.0, hours=24) -> ScenarioProfile:
 
 
 def test_scenario_set_uses_api_default_generator() -> None:
-    """구간(m_t) 있는 기준 예측이면 API 기본 생성기(v4). 경고가 없으면 아무것도 남기지 않는다."""
+    """구간(m_t)·계획일 있는 기준 예측이면 API 기본 생성기(v4, 가중치 확률). 경고가 없으면 아무것도
+    남기지 않는다."""
     logs = []
-    gen = vmc.scenario_set(_base().model_copy(update={"demand_margin_mw": [10.0] * 24}),
-                           logs.append)
+    start = datetime(2026, 11, 4, tzinfo=mix.forecast_client.KST)
+    gen = vmc.scenario_set(_base().model_copy(update={"demand_margin_mw": [10.0] * 24,
+                                                      "start": start}), logs.append)
     assert gen.generator == "v4" and gen.generator_note is None
+    assert gen.v4_probability == "weighted" and gen.n_eff >= 30
     assert len(gen.scenarios) == 10 and all(s.scenario_id.startswith("U") for s in gen.scenarios)
     assert sum(s.probability for s in gen.scenarios) == pytest.approx(1.0)
     assert logs == []
@@ -58,6 +61,8 @@ def test_measure_base_records_conditions(monkeypatch) -> None:
     result = vmc.measure_base(base, mix.solver_options(), n_combos=0, log=lambda s: None)
     assert result["generator"] == "v3" and "m_t" in result["generator_note"]
     assert result["plan_day"] == "2026-11-04" and result["renewable_model"] == "lightgbm"
+    assert "v4_probability" in result and "n_eff" in result  # v3 폴백이라 둘 다 None
+    assert result["v4_probability"] is None and result["n_eff"] is None
     assert result["rows"] == []
 
 

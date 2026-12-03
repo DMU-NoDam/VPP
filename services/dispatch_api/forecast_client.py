@@ -215,8 +215,19 @@ def _window(series: dict[str, TargetForecast], start: datetime, cfg: ForecastCon
     return window
 
 
+def _temperatures(points: list[dict] | None, window: slice) -> list[float] | None:
+    """weather_override 에서 계획일 구간의 기온 (℃). 예보가 없거나 기온이 빠졌으면 None."""
+    if points is None:
+        return None
+    part = points[window]
+    if any(p.get("temperature_c") is None for p in part):
+        return None
+    return [float(p["temperature_c"]) for p in part]
+
+
 def _profile(series: dict[str, TargetForecast], window: slice, start: datetime,
-             issued: datetime, weather: str, renewable_model: str) -> ScenarioProfile:
+             issued: datetime, weather: str, renewable_model: str,
+             points: list[dict] | None = None) -> ScenarioProfile:
     def part(target: str, field: str, floor: bool = False) -> list[float]:
         values = getattr(series[target], field)[window]
         # 태양광·풍력의 음수 예측은 출력 0 으로 본다
@@ -234,6 +245,7 @@ def _profile(series: dict[str, TargetForecast], window: slice, start: datetime,
         source="forecast_api",
         weather_input=weather,
         renewable_model=renewable_model,
+        temperature_c=_temperatures(points, window),
     )
 
 
@@ -253,7 +265,7 @@ def _realtime_base(now: datetime, cfg: ForecastConfig) -> ScenarioProfile:
         series |= fetch(issued, cfg, targets=(target,), weather="forecast", weather_points=points,
                         model=cfg.renewable_model, start_at_end_date=True)
     window = _window(series, start, cfg)
-    return _profile(series, window, start, issued, "forecast", cfg.renewable_model)
+    return _profile(series, window, start, issued, "forecast", cfg.renewable_model, points)
 
 
 def _common_base(now: datetime, cfg: ForecastConfig) -> ScenarioProfile:
@@ -265,15 +277,18 @@ def _common_base(now: datetime, cfg: ForecastConfig) -> ScenarioProfile:
     logger.info("Day-ahead 기준 예측: 데이터 %s 까지 → 계획일 %s (lead %dh)",
                 issued, start.date(), cfg.lead_h)
 
-    weather = cfg.weather_input
+    weather, points = cfg.weather_input, None
     try:
-        series = fetch(issued, cfg, weather=weather)
+        if weather == "forecast":
+            points = weather_forecast.weather_override(
+                [issued + h * HOUR for h in range(1, cfg.steps + 1)], issued)
+        series = fetch(issued, cfg, weather=weather, weather_points=points)
     except WeatherForecastError as e:
         logger.warning("기상 예보를 받지 못해 관측 기상으로 예측한다: %s", e)
-        weather = "observed"
+        weather, points = "observed", None
         series = fetch(issued, cfg, weather=weather)
     window = _window(series, start, cfg)
-    return _profile(series, window, start, issued, weather, "lstm")
+    return _profile(series, window, start, issued, weather, "lstm", points)
 
 
 def cached_latest_base(now: datetime | None = None) -> ScenarioProfile:
