@@ -251,6 +251,13 @@ def fetch_collector(base_url: str, name: str, limit: int) -> ApiResult:
 
 
 @st.cache_data(ttl=CFG.cache_ttl_s, show_spinner=False)
+def fetch_dispatch_base(base_url: str) -> ApiResult:
+    """GET /dispatch/base. MILP 가 쓴 기준 예측 (dispatch_api 가 시 단위로 캐시한다)."""
+    return logic.call_api("GET", f"{base_url}{API_PREFIX}/dispatch/base",
+                          timeout=CFG.api.timeout_short_s)
+
+
+@st.cache_data(ttl=CFG.cache_ttl_s, show_spinner=False)
 def fetch_stochastic_latest(base_url: str) -> ApiResult:
     """GET /dispatch/stochastic/latest. dispatch_api 가 미리 계산해 둔 결과라 바로 온다."""
     return logic.call_api("GET", f"{base_url}{API_PREFIX}/dispatch/stochastic/latest",
@@ -1518,12 +1525,14 @@ def page_vpp_view() -> None:
     계획·예측이 없으면 화면이 비어 있다고 말한다.
     """
     ctx = _ctx()
-    renew = logic.parse_renewables({})
-    if ctx.health["forecast_api"].ok:
-        res = fetch_forecast(ctx.urls["forecast_api"], ctx.settings.timeout_s)
+    # 태양광·풍력은 MILP 계획이 쓴 기준 예측 그대로 (dispatch_api). forecast_api 를 따로 부르면
+    # 실시간 계획일과 날짜가 어긋난다 (태양광·풍력 실측이 4주쯤 늦어 예측 시작이 다르다)
+    renew = logic.parse_base_renewables({})
+    if ctx.health["dispatch_api"].ok:
+        res = fetch_dispatch_base(ctx.urls["dispatch_api"])
         try:
             if res.ok:
-                renew = logic.parse_renewables(res.data)
+                renew = logic.parse_base_renewables(res.data)
         except (KeyError, TypeError, ValueError):
             pass
     smp_res = fetch_collector(ctx.urls["collector"], "smp", 1)

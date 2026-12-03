@@ -519,6 +519,17 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
 }
 ```
 
+## GET /api/v1/dispatch/base
+
+MILP (`demand_source=forecast`) 와 Two-Stage 가 쓰는 기준 예측. 대시보드 통합 관제가 계획과 같은
+태양광·풍력을 보여 주려고 부른다 (forecast_api `/forecast` 를 따로 부르면 태양광·풍력 예측 시작이
+발전원 실측 끝 (약 4주 전) 이라 실시간 계획일과 겹치지 않는다). `forecast_client.cached_latest_base`
+를 그대로 내며, 같은 시(時) 안에서는 MILP 와 같은 값이다.
+
+스키마: `shared/schemas.py` 의 `ScenarioProfile` (`demand_mw`, `solar_mw`, `wind_mw`, 각 90% 구간 반폭,
+`start`, `issued_at`, `source`, `weather_input`, `renewable_model`). forecast_api 를 쓸 수 없으면 503
+(config `base_profile` 로 폴백하지 않는다. MILP 도 이때 예측 기준으로 풀지 못한다).
+
 ## GET /api/v1/dispatch/stochastic/mix/latest
 
 대시보드 Two-Stage 탭 (발전원 조합 15개 VSS 비교) 용. 조합 15개 x RP·EV·EEV·WS 라 5분쯤 걸려서, 위

@@ -75,6 +75,8 @@ docker-compose up --build
 | dispatch_api | `POST /api/v1/scenarios` | 수요·태양광·풍력 불확실성 시나리오와 확률 |
 | dispatch_api | `POST /api/v1/dispatch/stochastic` | Two-Stage 급전 계획 + VSS (RP·EV·EEV, 선택 시 WS·EVPI) |
 | dispatch_api | `GET /api/v1/dispatch/stochastic/latest` | 서버가 미리 계산한 최신 Two-Stage 결과 |
+| dispatch_api | `GET /api/v1/dispatch/stochastic/mix/latest` | 서버가 계획일마다 계산한 발전원 조합 15개 VSS |
+| dispatch_api | `GET /api/v1/dispatch/base` | MILP·VSS 가 쓰는 기준 예측 (계획일 24h 수요·태양광·풍력) |
 
 `POST /api/v1/dispatch/milp`는 모든 필드에 기본값이 있어 `{}`만 보내도 수집 데이터의 최신 연속 24시간으로 푼다.
 

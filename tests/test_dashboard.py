@@ -348,20 +348,17 @@ def test_load_unit_specs_reads_repo_generators() -> None:
     assert sum(1 for f, _ in specs.values() if f in ("bituminous_coal", "anthracite")) == 7
 
 
-def _renew_points(value: float) -> dict:
-    return {"points": [{"datetime": f"2026-11-28T{h:02d}:00:00", "predicted": value}
-                       for h in range(3)]}
+def test_parse_base_renewables_uses_plan_hours() -> None:
+    """dispatch_api 기준 예측 (MILP 와 같은 계획일) → 시각별 태양광·풍력. ts 는 시간대 없이."""
+    frame = logic.parse_base_renewables({"start": "2026-12-04T00:00:00+09:00",
+                                         "demand_mw": [1.0, 1.0], "solar_mw": [0.0, 50.0],
+                                         "wind_mw": [7.0, 8.0]})
+    assert list(frame.ts) == [pd.Timestamp("2026-12-04 00:00"), pd.Timestamp("2026-12-04 01:00")]
+    assert list(frame.solar_mw) == [0.0, 50.0] and list(frame.wind_mw) == [7.0, 8.0]
 
 
-def test_parse_renewables_reads_solar_and_wind() -> None:
-    frame = logic.parse_renewables(
-        {"forecasts": {"solar": _renew_points(100.0), "wind": _renew_points(20.0)}})
-    assert list(frame.columns) == ["ts", "solar_mw", "wind_mw"]
-    assert frame.solar_mw.sum() == 300.0 and frame.wind_mw.sum() == 60.0
-
-
-def test_parse_renewables_without_series_is_empty() -> None:
-    assert logic.parse_renewables({"forecasts": {"demand": {"points": []}}}).empty
+def test_parse_base_renewables_without_start_is_empty() -> None:
+    assert logic.parse_base_renewables({"solar_mw": [1.0], "wind_mw": [1.0]}).empty
 
 
 def test_carbon_tradeoff_compares_like_with_like() -> None:

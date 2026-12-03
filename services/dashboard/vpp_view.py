@@ -76,8 +76,9 @@ def _renewables(milp: dict, renew: pd.DataFrame
                 ) -> tuple[list[float | None], list[float | None], bool]:
     """계획 시각별 태양광·풍력 예측. 예측이 없는 시각은 None ("예측 없음"), 하나라도 있으면 True.
 
-    대시보드가 받은 예측과 dispatch_api 가 계획에 쓴 예측은 발행 시각이 다를 수 있어 일부 시각만
-    겹칠 수 있다. 없는 시각을 0 으로 채우면 "출력 0" 으로 읽히므로 비워 둔다.
+    예측은 dispatch_api GET /dispatch/base (계획과 같은 기준 예측) 라 보통 모든 시각이 겹친다.
+    캐시가 시(時)를 넘겨 갈리면 일부만 겹칠 수 있다. 없는 시각을 0 으로 채우면 "출력 0" 으로
+    읽히므로 비워 둔다.
     """
     n = len(milp["timestamps"])
     if renew.empty:

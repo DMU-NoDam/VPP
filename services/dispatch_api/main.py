@@ -6,6 +6,8 @@
     POST /api/v1/dispatch/milp  UC + 경제급전 MILP (formulation.md 4장)
     POST /api/v1/dispatch/stochastic         Two-Stage + VSS (formulation.md 8~9절)
     GET  /api/v1/dispatch/stochastic/latest  대시보드용 미리 계산 결과 (precompute.py)
+    GET  /api/v1/dispatch/stochastic/mix/latest  발전원 조합별 VSS (대시보드 Two-Stage 탭)
+    GET  /api/v1/dispatch/base   MILP·VSS 가 쓰는 기준 예측 (대시보드 통합 관제의 태양광·풍력)
 
 ESS·탄소 전후 비교·위기 시나리오는 추후 추가한다.
 route 는 검증·호출·직렬화만 한다. 로직은 service.py 와 그 아래 모듈에 있다.
@@ -17,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from forecast_client import resolve_base
+from forecast_client import ForecastUnavailableError, cached_latest_base, resolve_base
 
 import precompute
 import service
@@ -31,6 +33,7 @@ from shared.constants import API_PREFIX
 from shared.schemas import (
     MilpRequest,
     MilpResponse,
+    ScenarioProfile,
     ScenarioRequest,
     ScenarioSetResponse,
     SolverOptions,
@@ -156,3 +159,16 @@ def dispatch_stochastic_latest() -> StochasticLatest:
 def dispatch_stochastic_mix_latest() -> StochasticMixLatest:
     """서버가 계획일마다 계산해 둔 발전원 조합 15개 VSS (대시보드 Two-Stage 탭용)."""
     return _MIX.snapshot()
+
+
+@app.get(f"{API_PREFIX}/dispatch/base", response_model=ScenarioProfile)
+def dispatch_base() -> ScenarioProfile:
+    """MILP (demand_source=forecast) 와 VSS 가 쓰는 기준 예측 (수요·태양광·풍력, 계획일 24h).
+
+    대시보드가 계획과 같은 태양광·풍력을 보여 주게 한다. forecast_api 를 못 쓰면 503
+    (MILP 도 이때 예측 기준으로 풀지 못한다).
+    """
+    try:
+        return cached_latest_base()
+    except ForecastUnavailableError as e:
+        raise HTTPException(503, str(e)) from e

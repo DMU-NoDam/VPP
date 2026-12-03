@@ -626,3 +626,30 @@ def test_api_stochastic_mix_latest(monkeypatch) -> None:
     assert r.status_code == 200
     data = r.json()
     assert data["state"] == "disabled" and data["result"] is None and data["plan_day"] is None
+
+
+def test_api_dispatch_base_returns_plan_forecast(monkeypatch) -> None:
+    """MILP 가 쓰는 기준 예측을 그대로 낸다 (대시보드 통합 관제의 태양광·풍력)."""
+    monkeypatch.setenv("PRECOMPUTE_ENABLED", "false")
+    main = _load("main")
+    base = sys.modules["scenarios"].DEFAULT_BASE.model_copy(update={
+        "source": "forecast_api", "renewable_model": "lightgbm",
+        "start": datetime(2026, 12, 4, tzinfo=sys.modules["forecast_client"].KST)})
+    monkeypatch.setattr(main, "cached_latest_base", lambda: base)
+    r = TestClient(main.app).get("/api/v1/dispatch/base")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["solar_mw"] == base.solar_mw and data["wind_mw"] == base.wind_mw
+    assert data["start"].startswith("2026-12-04") and data["renewable_model"] == "lightgbm"
+
+
+def test_api_dispatch_base_unavailable_is_503(monkeypatch) -> None:
+    monkeypatch.setenv("PRECOMPUTE_ENABLED", "false")
+    main = _load("main")
+
+    def down():
+        raise main.ForecastUnavailableError("forecast_api 호출 실패")
+
+    monkeypatch.setattr(main, "cached_latest_base", down)
+    r = TestClient(main.app).get("/api/v1/dispatch/base")
+    assert r.status_code == 503 and "forecast_api" in r.json()["detail"]
