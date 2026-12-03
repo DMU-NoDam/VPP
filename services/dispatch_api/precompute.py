@@ -11,18 +11,24 @@ base_profile 로 폴백한 결과면 retry_interval 마다 forecast_api 를 다�
 
 발전원 조합 15개 VSS (대시보드 Two-Stage 탭, vss_mix_compute.py) 도 같은 스레드에서 푼다.
 5분쯤 걸려서 매번 풀지 않고, VSS 타일의 기준 예측 계획일이 바뀌었을 때만 같은 기준 예측으로 푼다
-(mix_enabled). GET /api/v1/dispatch/stochastic/mix/latest 가 결과를 돌려준다.
+(mix_enabled). 풀이는 별도 프로세스에서 돈다 (run_isolated) — 같은 프로세스면 GIL 을 나눠 써서
+그동안 MILP 요청이 대시보드 대기 시간(12초)을 넘겼다.
+GET /api/v1/dispatch/stochastic/mix/latest 가 결과를 돌려준다.
 환경변수 PRECOMPUTE_ENABLED=false 면 스레드를 띄우지 않는다 (테스트·로컬 디버깅용).
 """
 
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import threading
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TypeVar
 
 import vss_mix_compute
 from forecast_client import KST, resolve_base
@@ -40,6 +46,7 @@ from shared.schemas import (
 from units import cfg_value, load_units, read_stochastic_yaml
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_MINUTE = 60
 FALLBACK_SOURCE = "config"  # resolve_base 가 base_profile 로 폴백했을 때의 ScenarioProfile.source
@@ -206,6 +213,17 @@ class MixStore:
             )
 
 
+def run_isolated(fn: Callable[..., T], *args: object) -> T:
+    """fn(*args) 를 별도 프로세스 (spawn) 에서 돌려 결과를 받는다. 예외도 그대로 올라온다.
+
+    fn 과 인자는 pickle 할 수 있어야 한다 (모듈 최상위 함수, pydantic 모델). spawn 은 부모의
+    sys.path 를 넘겨받아 dispatch_api 모듈을 그대로 import 한다.
+    """
+    with ProcessPoolExecutor(max_workers=1,
+                             mp_context=multiprocessing.get_context("spawn")) as pool:
+        return pool.submit(fn, *args).result()
+
+
 def compute_mix_if_needed(store: LatestStore, mix: MixStore) -> bool:
     """VSS 타일의 기준 예측 계획일이 조합별 결과와 다르면 15 조합을 다시 푼다. 풀었으면 True.
 
@@ -220,7 +238,8 @@ def compute_mix_if_needed(store: LatestStore, mix: MixStore) -> bool:
     logger.info("발전원 조합별 VSS 계산 시작: 계획일 %s", base.start.date())
     try:
         opts = SolverOptions(time_limit_s=mix.cfg.mix_time_limit_s, mip_gap=mix.cfg.mip_gap)
-        result = vss_mix_compute.measure_base(base, opts, log=logger.info)
+        # 진행 로그는 자식 프로세스의 print (컨테이너 로그에 그대로 나온다)
+        result = run_isolated(vss_mix_compute.measure_base, base, opts)
     except Exception as e:  # 스레드가 죽지 않게 모든 실패를 상태로 남긴다
         logger.exception("발전원 조합별 VSS 계산 실패")
         mix.set_error(f"{type(e).__name__}: {e}")

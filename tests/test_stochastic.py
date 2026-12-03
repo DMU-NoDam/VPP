@@ -5,6 +5,7 @@
 
 import dataclasses
 import importlib.util
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -571,6 +572,9 @@ def _mix_store(monkeypatch, enabled: bool = True):
         return {"plan_day": base.start.date().isoformat(), "rows": []}
 
     monkeypatch.setattr(precompute.vss_mix_compute, "measure_base", measure)
+    # 실제로는 별도 프로세스에서 돈다 (test_mix_runs_measure_in_subprocess). 가짜 measure 를 쓰려고
+    # 여기서는 같은 프로세스에서 부른다
+    monkeypatch.setattr(precompute, "run_isolated", lambda fn, *args: fn(*args))
     return precompute, precompute.LatestStore(cfg), precompute.MixStore(cfg), calls
 
 
@@ -653,3 +657,21 @@ def test_api_dispatch_base_unavailable_is_503(monkeypatch) -> None:
     monkeypatch.setattr(main, "cached_latest_base", down)
     r = TestClient(main.app).get("/api/v1/dispatch/base")
     assert r.status_code == 503 and "forecast_api" in r.json()["detail"]
+
+
+def test_run_isolated_runs_in_another_process() -> None:
+    """조합별 VSS (5분) 를 같은 프로세스에서 돌리면 GIL 때문에 MILP 요청이 늦어진다."""
+    precompute = _load("precompute")
+    assert precompute.run_isolated(os.getpid) != os.getpid()
+
+
+def test_mix_runs_measure_in_subprocess(result, monkeypatch) -> None:
+    precompute, store, mix, _ = _mix_store(monkeypatch)
+    used = []
+    monkeypatch.setattr(precompute, "run_isolated",
+                        lambda fn, *args: used.append(fn) or fn(*args))
+    base = sys.modules["scenarios"].DEFAULT_BASE.model_copy(update={
+        "source": "forecast_api", "start": datetime(2026, 12, 3, tzinfo=precompute.KST)})
+    store.set_done(result, datetime.now(precompute.KST), base)
+    assert precompute.compute_mix_if_needed(store, mix)
+    assert used == [precompute.vss_mix_compute.measure_base]

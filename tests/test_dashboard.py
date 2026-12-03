@@ -357,6 +357,25 @@ def test_parse_base_renewables_uses_plan_hours() -> None:
     assert list(frame.solar_mw) == [0.0, 50.0] and list(frame.wind_mw) == [7.0, 8.0]
 
 
+def test_fetch_milp_does_not_cache_failure(monkeypatch) -> None:
+    """MILP 가 대기 시간을 넘겨 실패하면 캐시하지 않는다.
+
+    서버가 풀리면 다음 새로고침에 바로 뜬다.
+    """
+    import streamlit as st
+
+    sys.path.insert(0, str(DASHBOARD_DIR))
+    import app
+
+    st.cache_data.clear()
+    replies = iter([logic.ApiResult(error="ReadTimeout"), logic.ApiResult(data={"status": "ok"})])
+    monkeypatch.setattr(app.logic, "call_api", lambda *a, **k: next(replies))
+    assert not app.fetch_milp("http://x", None, 1.0).ok
+    assert app.fetch_milp("http://x", None, 1.0).ok
+    assert app.fetch_milp("http://x", None, 1.0).ok  # 성공은 캐시 (더 부르지 않는다)
+    st.cache_data.clear()
+
+
 def test_parse_base_renewables_without_start_is_empty() -> None:
     assert logic.parse_base_renewables({"solar_mw": [1.0], "wind_mw": [1.0]}).empty
 

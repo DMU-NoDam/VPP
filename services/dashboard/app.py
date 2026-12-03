@@ -379,22 +379,42 @@ def stochastic_result(ctx: Context, label: str = "") -> tuple[dict, str]:
     return mock, mock_tag(f"{prefix}목업")
 
 
+class _FailedError(Exception):
+    """캐시 함수 안에서 실패 응답을 밖으로 내보낸다 (st.cache_data 는 예외를 캐시하지 않는다)."""
+
+    def __init__(self, result: ApiResult) -> None:
+        super().__init__(result.error)
+        self.result = result
+
+
 @st.cache_data(ttl=CFG.api.ttl_range_s, show_spinner="MILP 급전 계획 계산 중…")
+def _fetch_milp_ok(base_url: str, payload_items: tuple, timeout: float) -> ApiResult:
+    """성공한 MILP 응답만 캐시한다. 실패는 _FailedError 로 올린다."""
+    res = logic.call_api("POST", f"{base_url}{API_PREFIX}/dispatch/milp",
+                         payload=dict(payload_items), timeout=timeout)
+    if not res.ok:
+        raise _FailedError(res)
+    return res
+
+
 def fetch_milp(base_url: str, ess_mode: str | None, timeout: float,
                use_ess: bool = True, include_units: bool = False) -> ApiResult:
     """POST /dispatch/milp. 수요를 주지 않으면 dispatch_api 가 forecast_api Day-ahead 예측을 쓰고,
     예측을 못 받으면 수집 데이터의 최신 연속 24h 로 대신한다 (응답 demand_source).
 
     ess_mode None 은 config/ess.yaml 기본(cost). 유닛 x 시간 급전값(응답 ~70KB)은 Merit Order
-    스택이 쓰는 기본 계획에서만 받는다.
+    스택이 쓰는 기본 계획에서만 받는다. 실패(시간 초과 등)는 캐시하지 않아 서버가 풀리면 다음
+    새로고침에 바로 다시 부른다.
     """
     payload: dict = {"include_units": include_units}
     if ess_mode:
         payload["ess_mode"] = ess_mode
     if not use_ess:
         payload["use_ess"] = False
-    return logic.call_api("POST", f"{base_url}{API_PREFIX}/dispatch/milp", payload=payload,
-                          timeout=timeout)
+    try:
+        return _fetch_milp_ok(base_url, tuple(sorted(payload.items())), timeout)
+    except _FailedError as e:
+        return e.result
 
 
 def milp_result(ctx: Context, ess_mode: str | None = None, use_ess: bool = True) -> dict | None:
