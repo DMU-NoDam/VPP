@@ -1,8 +1,62 @@
 # VPP 전력 수급 최적화
 
-한국 전력시장(CBP) 데이터를 공공 API로 수집해 전력 수요·태양광·풍력을 예측하고, 그 결과로 기동정지(UC) 포함 경제급전(ED)을 MILP로 풀어 Rule-based 대비 비용·탄소·ESS 피크 감소 효과를 비교하는 시스템이다. 선택 과제는 **A. Two-Stage Stochastic (VSS)** 를 구현했다.
+<p align="center">
+  <img src="docs/images/hero.png" alt="VPP 통합 관제 대시보드 — 발전원 6종과 VPP 관제센터" width="720">
+</p>
 
-모든 서비스는 `docker-compose up` 한 번으로 뜨고, 서비스끼리는 서로의 코드를 import하지 않고 REST(HTTP)로만 통신한다.
+> 공공데이터로 내일의 전력 수요·태양광·풍력을 **예측**하고, 발전기를 언제 켜고 얼마나 돌릴지 **최적화**해서, 규칙대로 돌릴 때보다 **싸고 탄소가 적은** 급전 계획을 만든다. 예측이 빗나갈 때를 대비한 **Two-Stage Stochastic (선택 과제 A)** 까지 포함한다.
+
+## 한눈에 보기
+
+```mermaid
+flowchart LR
+    A["① 수집<br/>KPX · 공공데이터포털<br/>기상청 · K-water"] --> B["② 예측<br/>수요 · 태양광 · 풍력<br/>LSTM + 90% 예측구간"]
+    B --> C["③ 최적화<br/>MILP 기동정지 + 급전<br/>ESS · 탄소 · 제약 검증"]
+    B --> D["④ 불확실성<br/>수요 시나리오 10개<br/>Two-Stage · VSS"]
+    C --> E["⑤ 대시보드<br/>통합 관제 · 분석<br/>Two-Stage 테스트"]
+    D --> E
+```
+
+| 질문 | 답 |
+| --- | --- |
+| 무엇을 푸나 | 내일 24시간 동안 발전기 21기를 언제 켜고(0/1) 얼마나 돌릴지(MW) — 기동정지(UC) 포함 경제급전(ED) |
+| 무엇과 비교하나 | 연료비 싼 순서대로 켜는 Rule-based 계획. 같은 비용 회계로 절감률을 낸다 |
+| 무엇이 더 있나 | ESS 피크 감소, 발전원별 탄소 배출, 위기 시나리오(폭염·발전소 탈락·재생에너지 급감) 예비율 |
+| 어떻게 띄우나 | `docker-compose up` 한 번. 서비스 4개는 서로 import 하지 않고 REST(HTTP)로만 통신한다 |
+| API 키가 없으면 | 저장소의 CSV 스냅샷만으로 전체가 뜬다 |
+
+## 핵심 결과
+
+| KPI | 목표 | 결과 | 근거 |
+| --- | --- | --- | --- |
+| 수요 예측 MAPE (24h / 168h) | ≤ 4% / ≤ 7% | **3.42% / 3.37%** ✅ | `services/forecast_api/models/saved/model_comparison.md` (test 구간, LSTM) |
+| 90% 예측구간 커버리지 (수요 24h) | ≥ 85% | **88.8%** ✅ | 같은 파일 |
+| 태양광 / 풍력 nMAE (24h, 설비용량 기준) | ≤ 12% / ≤ 15% | **1.64% / 3.05%** ✅ | 같은 파일 |
+| MILP 비용 절감률 (vs Rule-based) | ≥ 10% | 계획일마다 다르다 | `scripts/measure_dispatch_kpi.py`, 대시보드 최적화 결과 패널 |
+| ESS 피크 감소율 | ≥ 5% | 계획일마다 다르다 | `scripts/measure_dispatch_kpi.py`, [docs/formulation.md](docs/formulation.md) 5.6장 |
+| VSS (Two-Stage 가치) | ≥ 3% | **11.19%** ✅ (계획일 2026-12-03) | [docs/formulation.md](docs/formulation.md) 7~9장 |
+
+## 화면
+
+### 통합 관제 — 지금 상태 · 발전원 3D · 예비율 · 위기 시나리오
+
+![통합 관제](docs/images/dashboard_main.png)
+
+가운데 3D 단지에서 발전원별 출력을 보고, 아래 타임라인으로 계획일 24시간을 넘겨 본다. 왼쪽 위기 시나리오를 누르면 그 상황의 예비율(7% 미만 Warning, 5% 미만 Critical)을 보여 준다. 하단은 Merit Order, ESS 충·방전, 탄소 추이, MILP·Two-Stage 결과.
+
+### 분석 — 기간별 탄소 · ESS 피크 감소 · 비용-탄소 Trade-off
+
+![분석](docs/images/dashboard_analysis.png)
+
+고른 기간의 실측 순수요로 MILP 를 ESS 있음·없음 두 번 풀어 비교한다. ESS 가 피크를 줄이고 비용을 낮추지만 충전 손실만큼 탄소가 늘 수 있다는 Trade-off 를 한 화면에 보여 준다.
+
+### Two-Stage 테스트 — 발전원 조합 15개의 VSS 비교
+
+![Two-Stage 테스트](docs/images/dashboard_two_stage.png)
+
+발전원 조합별로 Two-Stage 를 풀어 VSS 가 가장 높은·낮은 조합을 고르고, 조합을 누르면 3D 단지와 공급 구성이 바뀐다. dispatch_api 가 계획일이 바뀔 때마다 서버에서 계산한다.
+
+> 스크린샷은 로컬 실행 화면 예시다. 숫자는 계획일·데이터 스냅샷에 따라 달라진다.
 
 ## 구현 현황
 
@@ -18,24 +72,19 @@
 | 통합 관제 대시보드 (Streamlit) | 구현 | `services/dashboard` |
 
 ## 시스템 아키텍처
-```
-                Public API (KPX / data.go.kr / KMA / K-water)
-                                      │
-                                      ▼
-                              collector (8000) ◀──────────── REST ──────────────┐
-                                      │                                         │
-                                      │ write                                   │
-                                      ▼                                         │
-                                   data/csv                                     │
-                                      │ read                                    │
-                      ┌───────────────┴───────────────┐                         │
-                      ▼                               ▼                         │
-              forecast_api (8001) ◀── REST ── dispatch_api (8002) ── REST ──────┤
-                      ▲                               ▲                         │
-                      │ REST                          │ REST                    │
-                      └───────────────┬───────────────┘                         │
-                                      │                                         │
-                              dashboard (8501) ───────────────────────── REST ──┘
+
+```mermaid
+flowchart TB
+    EXT["Public API<br/>KPX · data.go.kr · 기상청 · K-water"] --> COL
+    OM["Open-Meteo<br/>전날 기상 예보"] -.-> DIS
+    COL["collector :8000<br/>수집 · GET /data/{name}"] -- write --> CSV[("data/csv<br/>스냅샷")]
+    CSV -- read --> FC["forecast_api :8001<br/>LSTM 예측 + 90% 구간"]
+    CSV -- read --> DIS["dispatch_api :8002<br/>MILP · ESS · 탄소<br/>시나리오 · Two-Stage"]
+    DIS -- REST --> FC
+    DIS -- REST --> COL
+    DASH["dashboard :8501<br/>Streamlit"] -- REST --> COL
+    DASH -- REST --> FC
+    DASH -- REST --> DIS
 ```
 
 외부 API 는 collector 가 받는다. 예외는 dispatch_api 의 Open-Meteo 전날 기상 예보 하나다 (아래 dispatch_api).
@@ -133,9 +182,8 @@ docker-compose up --build
 
 | 페이지 | 내용 |
 | --- | --- |
-| 통합 관제 | 수요·공급·예비율 게이지와 알람(7% 미만 Warning, 5% 미만 Critical), Merit Order, 최적화 결과, 탄소 추이, ESS, 위기 시나리오(실측 하루 기준) |
-| 분석 상세 | 168h 예측·성능 지표, 최적화 상세, 분석 기간별 탄소·ESS, 위기 시나리오 게이지, 배출 내역 |
-| 시간대 데이터 | KPX 실측 믹스, 출력 히트맵, 시간대 상세표·CSV |
+| 통합 관제 | 3D 발전 단지와 24시간 타임라인, 수요·공급·예비율 게이지와 알람(7% 미만 Warning, 5% 미만 Critical), 위기 시나리오, Merit Order, ESS, 탄소 추이, MILP·Two-Stage 결과 |
+| 분석 | 고른 기간의 탄소·ESS 분석 (ESS 있음·없음 MILP 재계획 비교), 비용·탄소 Trade-off, 발전원별 탄소 기여 |
 | Two-Stage 테스트 | 발전원 조합 15개의 VSS 비교 (3D 발전 단지, 최고·최저 조합, 비교표). 서버가 최신 계획일마다 계산 (`/dispatch/stochastic/mix/latest`), 없으면 스냅샷 |
 
 판정 기준·알람 임계값·목업 값은 `config/dashboard.yaml`에 있다.
@@ -168,7 +216,8 @@ GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 Python 3.11에서 `
 ├── docs/
 │   ├── formulation.md        # 수학적 정식화
 │   ├── api_spec.md           # 엔드포인트 요청/응답 샘플
-│   └── data_sources.md       # 데이터 출처
+│   ├── data_sources.md       # 데이터 출처
+│   └── images/               # README 스크린샷
 ├── scripts/
 │   ├── measure_dispatch_kpi.py   # MILP KPI 측정
 │   ├── build_scenario_v4.py      # 시나리오 v4 확률표
