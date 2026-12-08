@@ -2,11 +2,10 @@
 #   - 유연탄 73%, LNG 68%: 기후솔루션 「화력발전기 최소발전용량」 2025-08 표 2 의 범위 상한
 #     (발전 5사 석탄 48기 50~73%, 가스 85기 17~68%). 평균값은 석탄 60%, 가스 48%
 #     data/data-source/pdf/기후솔루션_화력발전기_최소발전용량.pdf
-#   - 국내탄 60%, 수력 100%: [팀 설정] 출처 없음 (data-source.md 에서 둘 다 [미정])
+#   - 국내탄 60%: [팀 설정] 출처 없음 (data-source.md 에서 [미정])
+#   - 수력 0: 되돌림
 #   - 원자력 80%: 그대로 (현행 감발 하한, 프레시안 2026-02-24)
 #   - 이전 값: 유연탄 60%, LNG 48%, 국내탄 40%, 수력 0
-#   - 주의: 수력 100% 는 저수율 제한(hydro_factor < 1)이 걸리면 p_min > p_max_eff 가 되어
-#           수력을 켤 수 없다
 # [적용 2026-12-03] 무부하 비용 비중 no_load_frac (k): 유연탄 · 국내탄 0.033, LNG 0.058
 #   - 시간당 비용 = k x 단가 x p_max x u + (1 - k) x 단가 x p (켜져 있기만 해도 드는 비용)
 #   - 값: KPG 193 무부하 비용 계수에서 정한 milp-noload 5689e2f 값 그대로 [미정]
@@ -237,7 +236,7 @@ generators:
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
   p_max_mw: 363.1
-  p_min_mw: 363.1
+  p_min_mw: 0
   ramp_up_mw_per_h: 363.1
   ramp_down_mw_per_h: 363.1
   min_up_h: 1
@@ -250,7 +249,7 @@ generators:
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
   p_max_mw: 363.1
-  p_min_mw: 363.1
+  p_min_mw: 0
   ramp_up_mw_per_h: 363.1
   ramp_down_mw_per_h: 363.1
   min_up_h: 1
@@ -263,7 +262,7 @@ generators:
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
   p_max_mw: 363.1
-  p_min_mw: 363.1
+  p_min_mw: 0
   ramp_up_mw_per_h: 363.1
   ramp_down_mw_per_h: 363.1
   min_up_h: 1
@@ -276,7 +275,7 @@ generators:
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
   p_max_mw: 363.1
-  p_min_mw: 363.1
+  p_min_mw: 0
   ramp_up_mw_per_h: 363.1
   ramp_down_mw_per_h: 363.1
   min_up_h: 1
@@ -289,7 +288,7 @@ generators:
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
   p_max_mw: 363.1
-  p_min_mw: 363.1
+  p_min_mw: 0
   ramp_up_mw_per_h: 363.1
   ramp_down_mw_per_h: 363.1
   min_up_h: 1
