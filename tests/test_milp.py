@@ -156,16 +156,22 @@ def test_ramp_up_limits_output_growth(make_generator, make_input):
 def test_ramp_down_limits_output_drop(make_generator, make_input):
     """램프다운: 수요가 급락해도 직전 출력에서 ramp_down 이상 못 내린다.
 
-    p_init 80, ramp_down 10 -> t=0 에 70 MW 가 하한. 수요 40 MW 를 맞추려면
-    과잉발전이 되므로 MILP 는 못 푼다 (슬랙 없이는 infeasible).
+    p_init 80, ramp_down 10 -> t=0 에 70 MW 가 하한. 수요는 40 MW 다.
+    수급 균형이 공급 >= 수요 라서 풀리지만, 출력은 70 MW 아래로 못 내려가고
+    남는 30 MW 는 과잉발전(surplus)으로 기록된다.
     """
     slow = make_generator(
         gen_id="slow", p_max_mw=100.0, p_min_mw=10.0,
         ramp_up_mw_per_h=10.0, ramp_down_mw_per_h=10.0,
     )
     inp = make_input([slow], [40.0], reserve_margin_ratio=0.0, p_init_mw={"slow": 80.0})
+    result = solve(inp)
 
-    assert solve(inp).status == "infeasible"
+    assert result.status == "optimal"
+    assert result.units[0].p_mw[0] == pytest.approx(70.0)
+    assert result.surplus_mw == pytest.approx([30.0])
+    assert validation.check_ramp(result, [slow], inp.p_init_mw) == []
+    assert validation.check_power_balance(result) == []
 
 
 def test_initial_state_forces_min_up_time(make_generator, make_input):
@@ -244,15 +250,23 @@ def test_hydro_limit_triggers_below_threshold(make_generator, make_input):
 
 
 def test_hydro_not_limited_above_threshold(make_generator, make_input):
+    """저수율 >= 30% 이면 수력 상한이 그대로다.
+
+    수요를 상한과 같은 100 MW 로 둔다. 상한이 조금이라도 줄었다면 풀리지 않는다.
+    (수요가 상한보다 작으면 수력은 연료비 0 이라 공급 >= 수요 에서 출력이 하나로
+    정해지지 않는다.)
+    """
     hydro = make_generator(
         gen_id="hydro_1", fuel="hydro", p_max_mw=100.0, p_min_mw=0.0,
         fuel_cost_krw_per_mwh=0.0,
     )
-    inp = make_input([hydro], [90.0], reserve_margin_ratio=0.0, storage_rate_pct=45.0)
+    inp = make_input([hydro], [100.0], reserve_margin_ratio=0.0, storage_rate_pct=45.0)
     result = solve(inp)
 
+    assert result.status == "optimal"
     assert result.hydro_factor == 1.0
-    assert result.units[0].p_mw[0] == pytest.approx(90.0)
+    assert result.units[0].p_max_eff_mw == pytest.approx(100.0)
+    assert result.units[0].p_mw[0] == pytest.approx(100.0)
 
 
 def test_hydro_fixed_mode(make_generator, make_input):

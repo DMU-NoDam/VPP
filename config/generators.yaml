@@ -1,3 +1,15 @@
+# [적용 2026-12-02] 최소출력(p_min_mw) = p_max x 발전원별 비율
+#   - 유연탄 73%, LNG 68%: 기후솔루션 「화력발전기 최소발전용량」 2025-08 표 2 의 범위 상한
+#     (발전 5사 석탄 48기 50~73%, 가스 85기 17~68%). 평균값은 석탄 60%, 가스 48%
+#     data/data-source/pdf/기후솔루션_화력발전기_최소발전용량.pdf
+#   - 국내탄 60%: [팀 설정] 출처 없음 (data-source.md 에서 [미정])
+#   - 수력 0: 되돌림
+#   - 원자력 80%: 그대로 (현행 감발 하한, 프레시안 2026-02-24)
+#   - 이전 값: 유연탄 60%, LNG 48%, 국내탄 40%, 수력 0
+# [적용 2026-12-03] 무부하 비용 비중 no_load_frac (k): 유연탄 · 국내탄 0.033, LNG 0.058
+#   - 시간당 비용 = k x 단가 x p_max x u + (1 - k) x 단가 x p (켜져 있기만 해도 드는 비용)
+#   - 값: KPG 193 무부하 비용 계수에서 정한 milp-noload 5689e2f 값 그대로 [미정]
+#   - 원자력 · 수력은 0 (항목 없음)
 generators:
 - id: nuclear_1  # 새울 1호기
   fuel: nuclear
@@ -67,7 +79,7 @@ generators:
 - id: coal_1  # 태안 9호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
-  p_min_mw: 4853.2
+  p_min_mw: 5904.8
   ramp_up_mw_per_h: 14559.7
   ramp_down_mw_per_h: 14559.7
   min_up_h: 6
@@ -76,10 +88,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
+  no_load_frac: 0.033
 - id: coal_2  # 태안 10호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
-  p_min_mw: 4853.2
+  p_min_mw: 5904.8
   ramp_up_mw_per_h: 14559.7
   ramp_down_mw_per_h: 14559.7
   min_up_h: 6
@@ -88,10 +101,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
+  no_load_frac: 0.033
 - id: coal_3  # 삼척블루파워 1호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
-  p_min_mw: 4853.2
+  p_min_mw: 5904.8
   ramp_up_mw_per_h: 14559.7
   ramp_down_mw_per_h: 14559.7
   min_up_h: 6
@@ -100,10 +114,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
+  no_load_frac: 0.033
 - id: coal_4  # 삼척블루파워 2호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
-  p_min_mw: 4853.2
+  p_min_mw: 5904.8
   ramp_up_mw_per_h: 14559.7
   ramp_down_mw_per_h: 14559.7
   min_up_h: 6
@@ -112,10 +127,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
+  no_load_frac: 0.033
 - id: coal_5  # 고성하이 1호기
   fuel: bituminous_coal
   p_max_mw: 8011.7
-  p_min_mw: 4807
+  p_min_mw: 5848.5
   ramp_up_mw_per_h: 14421.1
   ramp_down_mw_per_h: 14421.1
   min_up_h: 6
@@ -124,10 +140,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
+  no_load_frac: 0.033
 - id: anthracite_1  # 동해 1호기
   fuel: anthracite
   p_max_mw: 200
-  p_min_mw: 80
+  p_min_mw: 120
   ramp_up_mw_per_h: 120
   ramp_down_mw_per_h: 120
   min_up_h: 6
@@ -136,10 +153,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
+  no_load_frac: 0.033
 - id: anthracite_2  # 동해 2호기
   fuel: anthracite
   p_max_mw: 200
-  p_min_mw: 80
+  p_min_mw: 120
   ramp_up_mw_per_h: 120
   ramp_down_mw_per_h: 120
   min_up_h: 6
@@ -148,10 +166,11 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
+  no_load_frac: 0.033
 - id: lng_1  # 울산GPS
   fuel: lng
   p_max_mw: 11303.3
-  p_min_mw: 5425.9
+  p_min_mw: 7686.2
   ramp_up_mw_per_h: 33909.8
   ramp_down_mw_per_h: 33909.8
   min_up_h: 2
@@ -160,10 +179,11 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 1
   init_state_h: 2
+  no_load_frac: 0.058
 - id: lng_2  # 통영에코파워
   fuel: lng
   p_max_mw: 9322.7
-  p_min_mw: 4475.2
+  p_min_mw: 6339.4
   ramp_up_mw_per_h: 27968
   ramp_down_mw_per_h: 27968
   min_up_h: 2
@@ -172,10 +192,11 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 1
   init_state_h: 2
+  no_load_frac: 0.058
 - id: lng_3  # 여주천연가스
   fuel: lng
   p_max_mw: 9212.1
-  p_min_mw: 4421.8
+  p_min_mw: 6264.2
   ramp_up_mw_per_h: 27636.3
   ramp_down_mw_per_h: 27636.3
   min_up_h: 2
@@ -184,10 +205,11 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
+  no_load_frac: 0.058
 - id: lng_4  # 신평택
   fuel: lng
   p_max_mw: 8659.4
-  p_min_mw: 4156.5
+  p_min_mw: 5888.4
   ramp_up_mw_per_h: 25978.1
   ramp_down_mw_per_h: 25978.1
   min_up_h: 2
@@ -196,10 +218,11 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
+  no_load_frac: 0.058
 - id: lng_5  # 파주문산 1호기
   fuel: lng
   p_max_mw: 8290.9
-  p_min_mw: 3979.6
+  p_min_mw: 5637.8
   ramp_up_mw_per_h: 24872.7
   ramp_down_mw_per_h: 24872.7
   min_up_h: 2
@@ -208,6 +231,7 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
+  no_load_frac: 0.058
 - id: hydro_1  # 충주 1호기
   fuel: hydro
   fuel_cost_krw_per_mwh: 0

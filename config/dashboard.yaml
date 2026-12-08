@@ -23,6 +23,10 @@ targets:
   vss_pct: {value: 3.0, unit: "%", source: 과제 원문 L90 (이상)}
   ess_peak_cut_pct: {value: 5.0, unit: "%", source: 과제 원문 L103 (이상)}
   crisis_reserve_pct: {value: 5.0, unit: "%", source: 과제 원문 L109 (이상)}
+  carbon_cut_pct:
+    value: 5.0
+    unit: "%"
+    source: "[팀 설정] 과제 정량 기준에 탄소 항목 없음. config/carbon.yaml reduction.default_target_pct 와 같은 값"
 
 # ── API 호출 ─────────────────────────────────────────────────────────────────
 
@@ -35,6 +39,10 @@ api:
     value: 90
     unit: s
     source: "[가정] 분석 기간 MILP 재계획 (7일=168h 한 번 약 22초, 2026-11-30 측정) + 여유"
+  timeout_pareto:
+    value: 120
+    unit: s
+    source: "[가정] POST /dispatch/pareto. config/carbon.yaml 의 총 시간 예산 30초 + 모델 생성·직렬화 여유"
   stochastic_timeout_margin:
     value: 60.0
     unit: s

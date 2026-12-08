@@ -103,11 +103,17 @@ def test_power_balance_includes_ess(two_price_hours, make_ess):
 
 
 def test_charge_power_limit_binds(two_price_hours, make_ess):
-    """충전 출력 한계가 10 MW 면 그 이상 충전하지 않는다."""
+    """충전 출력 한계가 10 MW 면 그 이상 충전하지 않는다.
+
+    종료 SOC 하한을 초기와 같게 둬서 방전하려면 반드시 충전해야 하게 만든다
+    (하한이 없으면 초기 SOC 만으로 방전할 수 있어 충전량이 하나로 정해지지 않는다).
+      t=0 충전 10 -> soc 200 + 0.8 x 10 = 208, t=1 방전 (208 - 200) x 0.8 = 6.4
+    """
     _, inp = two_price_hours
-    result = solve(inp, ess=make_ess(power_charge_mw=10.0))
+    result = solve(inp, ess=make_ess(power_charge_mw=10.0, soc_final_min_pct=50.0))
 
     assert result.ess.charge_mw[0] == pytest.approx(10.0)
+    assert result.ess.discharge_mw[1] == pytest.approx(6.4)
 
 
 def test_discharge_power_limit_binds(two_price_hours, make_ess):

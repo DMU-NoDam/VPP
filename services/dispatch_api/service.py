@@ -11,6 +11,7 @@ config/데이터 로딩 -> 최적화 -> 제약 재검증 -> 응답 조립을 순
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -23,6 +24,7 @@ from forecast_client import ForecastUnavailableError, cached_latest_base
 import baseline
 import carbon
 import milp
+import pareto
 import validation
 from loaders.config_loader import (
     ConfigError,
@@ -41,7 +43,10 @@ from models import DispatchInput, DispatchResult, EssSpec, Generator, Settings
 from schedule import cost_reduction_pct, merit_order
 from shared.schemas import (
     BaselineComparison,
+    CarbonReduction,
     CarbonSummary,
+    CarbonUnitChange,
+    CarbonUnitOperation,
     CheckItem,
     CostBreakdown,
     EssSummary,
@@ -50,6 +55,9 @@ from shared.schemas import (
     MilpRequest,
     MilpResponse,
     ModelSizeOut,
+    ParetoPoint,
+    ParetoRequest,
+    ParetoResponse,
     UnitHour,
 )
 
@@ -339,7 +347,7 @@ def _checks(
     infeasible 해는 급전값이 전부 0 이라 "수급 균형 위반"이 뜨는데, 그건 제약을
     어긴 계획이 아니라 계획이 없는 것이다. 그대로 내보내면 원인을 오해한다.
     """
-    if result.status not in SOLVED_STATUSES:
+    if not result.has_solution or result.status not in SOLVED_STATUSES:
         return [CheckItem(
             name="제약 검증",
             ok=False,
@@ -357,8 +365,13 @@ def run_milp(req: MilpRequest) -> MilpResponse:
     status 가 optimal 이 아니면 급전값 대신 진단용 notes 를 채워 돌려준다.
     성공 응답을 억지로 만들지 않는다 (CLAUDE.local.md infeasible 처리).
     """
+    if req.carbon_cap_ton is not None and req.allow_load_shedding:
+        raise DataError("탄소 상한과 부하차단을 함께 사용할 수 없습니다")
     cfg = settings()
     fleet = generators(cfg)
+    if req.carbon_accounting == "lifecycle":
+        analysis_config = carbon.load_analysis_config(CONFIG_DIR / "carbon.yaml")
+        fleet = carbon.analysis_fleet(fleet, analysis_config)
     inp, demand_source, input_notes = build_input(req, cfg, fleet)
 
     penalty = (
@@ -373,9 +386,11 @@ def run_milp(req: MilpRequest) -> MilpResponse:
         allow_load_shedding=req.allow_load_shedding,
         shed_penalty_krw_per_mwh=penalty,
         ess=ess,
+        carbon_cap_ton=req.carbon_cap_ton,
     )
 
     comparison: BaselineComparison | None = None
+    rule: DispatchResult | None = None
     if req.include_baseline:
         # baseline 은 페널티 없이 돈다. 규칙으로 못 채운 양은 shed_mw 로 남기고
         # 비용에는 섞지 않는다 (섞으면 절감률이 페널티 크기에 좌우된다).
@@ -399,6 +414,8 @@ def run_milp(req: MilpRequest) -> MilpResponse:
             constraints=_checks(rule, list(inp.generators), inp),
         )
 
+    reduction = _carbon_reduction(req, inp, cfg, result, ess, rule)
+
     size = result.size
     return MilpResponse(
         status=result.status,
@@ -416,12 +433,313 @@ def run_milp(req: MilpRequest) -> MilpResponse:
         hours=_hours(result),
         units=_units(result) if req.include_units else None,
         merit_order=[MeritOrderEntry(**row) for row in merit_order(result)],
-        carbon=CarbonSummary(**carbon.summary(result)),
+        carbon=_carbon_summary(result, req),
+        carbon_reduction=reduction,
         ess=_ess(result),
-        constraints=_checks(result, list(inp.generators), inp),
+        constraints=_checks(result, list(inp.generators), inp) + _cap_checks(result, req),
         baseline=comparison,
         reserve_ratio=inp.reserve_margin_ratio,
         hydro_factor=result.hydro_factor,
         demand_source=demand_source,
         notes=input_notes + result.notes,
+    )
+
+
+def _cap_checks(result: DispatchResult, req: MilpRequest) -> list[CheckItem]:
+    if req.carbon_cap_ton is None or not result.has_solution:
+        return []
+    total = carbon.total_ton(result.units)
+    tolerance = carbon.load_analysis_config(CONFIG_DIR / "carbon.yaml")["pareto"][
+        "emission_tolerance_ton"
+    ]
+    return [CheckItem(name="탄소 상한", ok=total <= req.carbon_cap_ton + tolerance,
+                      detail=f"{total:.6f} <= {req.carbon_cap_ton:.6f} t")]
+
+
+def _carbon_summary(result: DispatchResult, req: MilpRequest) -> CarbonSummary:
+    values = carbon.summary(result)
+    slack = None
+    binding = None
+    if req.carbon_cap_ton is not None and result.has_solution:
+        tolerance = carbon.load_analysis_config(CONFIG_DIR / "carbon.yaml")["pareto"][
+            "emission_tolerance_ton"
+        ]
+        slack = req.carbon_cap_ton - values["total_ton"]
+        binding = abs(slack) <= tolerance
+    basis, unit = _accounting(req)
+    return CarbonSummary(
+        **values, cap_ton=req.carbon_cap_ton, cap_slack_ton=slack, cap_binding=binding,
+        valid=result.has_solution, accounting_basis=basis, factor_unit=unit,
+    )
+
+
+def _accounting(req: MilpRequest) -> tuple[str, str]:
+    """응답에 적을 배출 계수의 산정 범위와 단위."""
+    if req.carbon_accounting == "lifecycle":
+        return "dispatchable_lifecycle_midpoint", "tCO2eq/MWh"
+    return "configured_generator_factors", "tCO2/MWh"
+
+
+def _fuel_energy_mwh(result: DispatchResult) -> dict[str, float]:
+    energy: dict[str, float] = {}
+    for unit in result.units:
+        energy[unit.fuel] = energy.get(unit.fuel, 0.0) + unit.energy_mwh
+    return energy
+
+
+def _unit_changes(plan: DispatchResult, reference: DispatchResult) -> list[CarbonUnitChange]:
+    """유닛별 운전 변화. 두 계획은 같은 유닛 집합을 쓴다."""
+    before = {u.unit_id: u for u in reference.units}
+    changes: list[CarbonUnitChange] = []
+    for unit in plan.units:
+        base = before.get(unit.unit_id)
+        changes.append(CarbonUnitChange(
+            unit_id=unit.unit_id,
+            fuel=unit.fuel,
+            energy_mwh=unit.energy_mwh,
+            energy_delta_mwh=unit.energy_mwh - (base.energy_mwh if base else 0.0),
+            on_hours=sum(unit.on),
+            on_hours_delta=sum(unit.on) - (sum(base.on) if base else 0),
+            startups=unit.n_startups,
+            startups_delta=unit.n_startups - (base.n_startups if base else 0),
+        ))
+    return changes
+
+
+def _carbon_reduction(
+    req: MilpRequest,
+    inp: DispatchInput,
+    cfg: Settings,
+    result: DispatchResult,
+    ess: EssSpec | None,
+    rule: DispatchResult | None,
+) -> CarbonReduction | None:
+    """비용 최소 해(`result`)를 기준으로 목표만큼 배출을 줄인 계획을 덧붙인다.
+
+    기본 계획과 비용 절감률 KPI 는 건드리지 않는다. 조건이 맞지 않으면 None 을
+    돌려주고 이유를 result.notes 에 남긴다 (docs/formulation.md 6.2).
+    """
+    if not req.include_carbon_reduction:
+        return None
+    if not result.has_solution or result.status not in SOLVED_STATUSES:
+        return None  # 기준 계획이 없으면 감축 기준도 없다
+    if req.allow_load_shedding:
+        result.notes.append("부하차단을 켜면 탄소 감축 분석을 생략한다 (상한과 함께 쓸 수 없다)")
+        return None
+    if req.carbon_cap_ton is not None:
+        result.notes.append("요청에 탄소 상한이 있어 추가 감축 분석을 생략한다")
+        return None
+
+    config = carbon.load_analysis_config(CONFIG_DIR / "carbon.yaml")
+    options = config["reduction"]
+    tolerance = float(config["pareto"]["emission_tolerance_ton"])
+    target = float(
+        req.carbon_reduction_target_pct
+        if req.carbon_reduction_target_pct is not None else options["default_target_pct"]
+    )
+    red = pareto.reduce_to_target(
+        inp, result,
+        solver_config=_solver_config(req, cfg),
+        hydro_policy=cfg.hydro_policy,
+        ess=ess,
+        target_pct=target,
+        emission_tolerance_ton=tolerance,
+        time_limit_s=float(options["time_limit_s"]),
+    )
+
+    plan = red.plan
+    checks: list[CheckItem] = []
+    if plan is not None and plan.has_solution:
+        checks = _checks(plan, list(inp.generators), inp)
+        checks.append(CheckItem(
+            name="탄소 상한",
+            ok=(red.plan_ton or 0.0) <= red.cap_ton + tolerance,
+            detail=f"{red.plan_ton or 0.0:.6f} <= {red.cap_ton:.6f} t",
+        ))
+    valid = plan is not None and plan.has_solution and all(c.ok for c in checks)
+    ref_cost = result.operating_cost_krw
+    basis, unit = _accounting(req)
+
+    plan_ton = red.plan_ton if valid else None
+    plan_cost = plan.operating_cost_krw if valid and plan else None
+    cut_ton = red.reference_ton - plan_ton if plan_ton is not None else None
+    reduction_pct = (
+        cut_ton / red.reference_ton * 100.0
+        if cut_ton is not None and red.reference_ton > 0 else None
+    )
+    achieved = reduction_pct is not None and reduction_pct >= target - 1e-6
+    notes = list(red.notes)
+    notes.append("기준은 같은 입력·예비율·ESS 조건의 비용 최소 MILP 계획이다 (Rule-based 아님)")
+    notes.append("기본 급전 계획과 비용 절감률 KPI 는 비용 최소 해를 그대로 쓴다")
+    if valid and not achieved:
+        notes.append("상한을 걸고 푼 해가 목표 감축률에 미달한다 — 숫자를 그대로 싣는다")
+    if not valid and plan is not None and plan.status == "infeasible":
+        notes.append("목표 감축률이 현재 설비·수요 조건에서 불가능하다")
+
+    return CarbonReduction(
+        target_pct=target,
+        cap_ton=red.cap_ton,
+        status=plan.status if plan is not None else "error",
+        valid=valid,
+        optimal=valid and plan is not None and plan.status == "optimal",
+        achieved=achieved,
+        accounting_basis=basis,
+        factor_unit=unit,
+        reference_ton=red.reference_ton,
+        plan_ton=plan_ton,
+        reduction_pct=reduction_pct,
+        max_reduction_pct=(
+            (red.reference_ton - red.minimum_ton) / red.reference_ton * 100.0
+            if not achieved and red.minimum_ton is not None and red.reference_ton > 0 else None
+        ),
+        reference_cost_won=ref_cost,
+        plan_cost_won=plan_cost,
+        cost_increase_pct=(
+            (plan_cost / ref_cost - 1.0) * 100.0
+            if plan_cost is not None and ref_cost > 0 else None
+        ),
+        cost_reduction_pct=(
+            cost_reduction_pct(rule, plan) if valid and plan is not None and rule is not None
+            else None
+        ),
+        abatement_cost_krw_per_ton=(
+            (plan_cost - ref_cost) / cut_ton
+            if plan_cost is not None and cut_ton is not None and cut_ton > tolerance else None
+        ),
+        hourly_ton=carbon.hourly_ton(plan.units) if valid and plan else [],
+        by_fuel_ton=carbon.by_fuel_ton(plan.units) if valid and plan else {},
+        by_fuel_delta_mwh=_delta_by_fuel(
+            _fuel_energy_mwh(plan), _fuel_energy_mwh(result)) if valid and plan else {},
+        by_fuel_delta_ton=_delta_by_fuel(
+            carbon.by_fuel_ton(plan.units), carbon.by_fuel_ton(result.units)
+        ) if valid and plan else {},
+        unit_changes=_unit_changes(plan, result) if valid and plan else [],
+        ess=_ess(plan) if valid and plan else None,
+        checks=checks,
+        elapsed_s=red.elapsed_s,
+        notes=notes,
+    )
+
+
+def _delta_by_fuel(after: dict[str, float], before: dict[str, float]) -> dict[str, float]:
+    """발전원별 변화량. 한쪽에만 있는 발전원도 남긴다."""
+    return {
+        fuel: after.get(fuel, 0.0) - before.get(fuel, 0.0)
+        for fuel in sorted(set(after) | set(before))
+    }
+
+
+def run_pareto(req: ParetoRequest) -> ParetoResponse:
+    """분석 입력을 한 번만 로딩하고 동일 조건에서 모든 점을 계산한다."""
+    if req.allow_load_shedding or req.carbon_cap_ton is not None:
+        raise DataError("Pareto에서는 부하차단 및 외부 carbon_cap_ton을 허용하지 않습니다")
+    if any(not math.isfinite(x) or not 0 <= x <= 100 for x in req.reduction_targets_pct):
+        raise DataError("감축 목표는 0~100 사이 유한한 백분율이어야 합니다")
+    if req.solver and req.solver.time_limit_s is not None:
+        limit = req.solver.time_limit_s
+        if not math.isfinite(limit) or limit <= 0:
+            raise DataError("solver 시간 제한은 양의 유한 값 또는 null이어야 합니다")
+    cfg = settings()
+    config = carbon.load_analysis_config(CONFIG_DIR / "carbon.yaml")
+    fleet = generators(cfg)
+    if req.carbon_accounting == "lifecycle":
+        fleet = carbon.analysis_fleet(fleet, config)
+    inp, demand_source, input_notes = build_input(req, cfg, fleet)
+    ess = ess_spec(req)
+    if ess and ess.mode == "combined":
+        raise DataError("비용·탄소 비교에서는 ESS cost 또는 peak_shaving 모드를 사용하세요")
+    if ess and ess.soc_final_min_mwh < ess.soc_init_mwh:
+        raise DataError("탄소 비교에서는 종료 SOC 하한이 초기 SOC 이상이어야 합니다")
+    options = config["pareto"]
+    sweep = pareto.run(
+        inp, solver_config=_solver_config(req, cfg), hydro_policy=cfg.hydro_policy, ess=ess,
+        points=req.points or options["points"],
+        total_time_limit_s=req.total_time_limit_s or options["total_time_limit_s"],
+        emission_tolerance_ton=options["emission_tolerance_ton"],
+        reduction_targets_pct=req.reduction_targets_pct,
+    )
+    reference = sweep.reference.result if sweep.reference else None
+    ref_carbon = carbon.total_ton(reference.units) if reference and reference.has_solution else None
+    ref_cost = reference.operating_cost_krw if reference and reference.has_solution else None
+
+    def point(attempt: pareto.Attempt) -> ParetoPoint:
+        result = attempt.result
+        checks = _checks(result, list(inp.generators), inp)
+        emissions = carbon.total_ton(result.units) if result.has_solution else None
+        if attempt.cap_ton is not None and emissions is not None:
+            checks.append(CheckItem(
+                name="탄소 상한",
+                ok=emissions <= attempt.cap_ton + options["emission_tolerance_ton"],
+                detail=f"{emissions:.6f} <= {attempt.cap_ton:.6f} t",
+            ))
+        valid = result.has_solution and all(c.ok for c in checks)
+        energy: dict[str, float] = {}
+        if valid:
+            for unit in result.units:
+                energy[unit.fuel] = energy.get(unit.fuel, 0) + unit.energy_mwh
+        return ParetoPoint(
+            label=attempt.label, status=result.status, valid=valid,
+            optimal=valid and result.status == "optimal", cap_ton=attempt.cap_ton,
+            carbon_ton=emissions if valid else None,
+            operating_cost_krw=result.operating_cost_krw if valid else None,
+            reduction_pct=(ref_carbon - emissions) / ref_carbon * 100
+            if valid and ref_carbon else None,
+            cost_increase_pct=(result.operating_cost_krw / ref_cost - 1) * 100
+            if valid and ref_cost else None,
+            fuel_energy_mwh=energy,
+            operations=[CarbonUnitOperation(
+                unit_id=u.unit_id, fuel=u.fuel, energy_mwh=u.energy_mwh,
+                on_hours=sum(u.on), startups=u.n_startups, p_mw=u.p_mw,
+            ) for u in result.units] if valid else [],
+            ess=_ess(result) if valid else None, checks=checks,
+            elapsed_s=attempt.elapsed_s, notes=result.notes,
+        )
+
+    points = [point(a) for a in sweep.attempts]
+    by_label = {p.label: p for p in points}
+    ref = by_label.get("cost_reference")
+    minimum = by_label.get("minimum_carbon_cost_tiebreak")
+    # 최적/근사 여부는 점에 보존한다. 모든 점과 실패 기록은 points에 남긴다.
+    candidates = sorted((p for p in points if p.valid),
+                        key=lambda p: (p.carbon_ton, p.operating_cost_krw))
+    frontier: list[ParetoPoint] = []
+    etol, ctol = options["emission_tolerance_ton"], options["cost_tolerance_krw"]
+    for p in candidates:
+        dominated = any(
+            q is not p and q.carbon_ton <= p.carbon_ton + etol
+            and q.operating_cost_krw <= p.operating_cost_krw + ctol
+            and (q.carbon_ton < p.carbon_ton - etol
+                 or q.operating_cost_krw < p.operating_cost_krw - ctol)
+            for q in candidates
+        )
+        duplicate = any(abs(q.carbon_ton - p.carbon_ton) <= etol
+                        and abs(q.operating_cost_krw - p.operating_cost_krw) <= ctol
+                        for q in frontier)
+        if not dominated and not duplicate:
+            frontier.append(p)
+    state = "complete" if sweep.complete else "partial"
+    if ref and ref.status in ("infeasible", "error"):
+        state = ref.status
+    if any(not p.valid and p.status == "optimal" for p in points):
+        state = "error"
+    return ParetoResponse(
+        state=state, timestamps=inp.timestamps,
+        accounting_basis=config["basis"] if req.carbon_accounting == "lifecycle"
+        else "configured_generator_factors",
+        factor_unit=config["unit"] if req.carbon_accounting == "lifecycle" else "tCO2/MWh",
+        factors={g.fuel: g.co2_ton_per_mwh for g in inp.generators},
+        reference=ref, minimum=minimum,
+        maximum_reduction_pct=(ref_carbon - sweep.minimum_emissions_ton) / ref_carbon * 100
+        if ref and ref.optimal and ref_carbon and sweep.minimum_emissions_ton is not None
+        and by_label["minimum_carbon"].valid else None,
+        points=points, frontier=frontier, elapsed_s=sweep.elapsed_s,
+        notes=sweep.notes + input_notes + [
+            f"수요 출처: {demand_source}",
+            "동일 수요·예비율·ESS 조건; 부하차단 금지. 기준은 Rule-based가 아닌 비용 최소 MILP.",
+            "급전 가능 발전원만의 모델 배출 추정치. 고정 재생발전·별도 기동 배출 제외.",
+            "전과정 범위 중간값은 시나리오 가정이며 국내 발전소 실측·공식 감축 실적이 아님."
+            if req.carbon_accounting == "lifecycle" else "기존 계수는 산정 범위가 혼합된 가정값.",
+            "무연탄은 전용 계수 자료가 없어 석탄 범위 중간값을 대용한 가정임.",
+            "frontier는 계산한 점 중 비지배 표본이며 전체 Pareto 집합이 아님.",
+        ],
     )

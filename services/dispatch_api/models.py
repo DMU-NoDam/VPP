@@ -35,6 +35,7 @@ class GeneratorSpec:
     u_init: int
     init_state_h: int
     fuel_cost_krw_per_mwh: float | None = None
+    no_load_frac: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,8 @@ class Generator:
     u_init: int
     init_state_h: int
     fuel_cost_krw_per_mwh: float
+    # 무부하 비중 k. 시간당 비용 = k x 단가 x p_max x u + (1 - k) x 단가 x p
+    no_load_frac: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,12 @@ class EssSchedule:
         """계통 기준 순출력 (+ 방전 / - 충전)."""
         return self.discharge_mw[t] - self.charge_mw[t]
 
+    def reserve_mw(self, t: int) -> float:
+        """예비력으로 셀 수 있는 남은 방전 여력 (milp.py 의 r_ess 상한과 같은 식)."""
+        power: float = self.spec.power_discharge_mw - self.discharge_mw[t] + self.charge_mw[t]
+        energy: float = (self.soc_mwh[t] - self.spec.soc_min_mwh) * self.spec.eta_discharge
+        return max(0.0, min(power, energy))
+
     @property
     def energy_charged_mwh(self) -> float:
         return sum(self.charge_mw)
@@ -301,6 +310,7 @@ class DispatchResult:
     size: ModelSize | None = None
     notes: list[str] = field(default_factory=list)
     ess: EssSchedule | None = None
+    has_solution: bool = True
     surplus_mw: list[float] = field(default_factory=list)
     """시간대별 과잉발전 (MW). 수요보다 많이 낸 양으로, 감발·수출 대상이다.
 
@@ -349,12 +359,16 @@ class DispatchResult:
         """가동 중인 유닛의 상한 합. 예비율 분자에 쓴다."""
         return sum(u.p_max_eff_mw for u in self.units if u.on[t])
 
+    def ess_reserve_mw(self, t: int) -> float:
+        """ESS 남은 방전 여력 (ESS 없으면 0)."""
+        return self.ess.reserve_mw(t) if self.ess is not None else 0.0
+
     def reserve_pct(self, t: int) -> float:
-        """(가동 용량 - 발전기 부하) / 발전기 부하 x 100."""
+        """(가동 용량 + ESS 여력 - 발전기 부하) / 발전기 부하 x 100."""
         load = self.generator_load_mw(t)
         if load <= 0:
             return 0.0
-        return (self.available_capacity_mw(t) - load) / load * 100.0
+        return (self.available_capacity_mw(t) + self.ess_reserve_mw(t) - load) / load * 100.0
 
     @property
     def peak_demand_mw(self) -> float:

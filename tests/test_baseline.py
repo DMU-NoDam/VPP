@@ -180,10 +180,32 @@ def test_baseline_reports_surplus_instead_of_breaking_ramp(make_generator, make_
 
 
 def test_baseline_decommits_to_avoid_overgeneration(make_generator, make_input):
-    """투입된 유닛의 최소출력 합이 수요를 넘으면 비싼 유닛을 더 뺀다.
+    """예비율을 지킬 수 있으면 최소출력 합이 수요를 넘지 않도록 비싼 유닛을 뺀다.
 
-    둘 다 p_min 60 인데 수요가 80 MW 다. 둘 다 돌리면 최소출력 합 120 > 80 이라
-    수급 균형을 못 맞춘다. 예비율보다 균형이 우선이므로 비싼 쪽을 뺀다.
+    둘 다 p_min 60 인데 수요가 80 MW 다. 둘 다 돌리면 최소출력 합 120 > 80 이다.
+    예비율 0 이면 cheap 혼자 용량 100 >= 80 이라 pricey 를 빼도 된다.
+    """
+    cheap = make_generator(gen_id="cheap", p_max_mw=100.0, p_min_mw=60.0,
+                           fuel_cost_krw_per_mwh=10_000)
+    pricey = make_generator(gen_id="pricey", p_max_mw=100.0, p_min_mw=60.0,
+                            fuel_cost_krw_per_mwh=90_000)
+    result = baseline.run(make_input([cheap, pricey], [80.0], reserve_margin_ratio=0.0))
+
+    by_id = {u.unit_id: u for u in result.units}
+    assert by_id["cheap"].on == [True]
+    assert by_id["pricey"].on == [False]
+    assert by_id["cheap"].p_mw[0] == pytest.approx(80.0)
+    assert result.surplus_mw == pytest.approx([0.0])
+    assert validation.check_power_balance(result) == []
+    assert validation.check_capacity(result, [cheap, pricey]) == []
+
+
+def test_baseline_keeps_reserve_over_avoiding_overgeneration(make_generator, make_input):
+    """빼면 예비율이 깨지는 유닛은 과잉발전이 생겨도 빼지 않는다 (MILP 와 같은 조건).
+
+    수급 균형이 공급 >= 수요 라서 과잉발전은 허용된다. 예비율 50% 면 필요 용량이
+    1.5 x 80 = 120 MW 라 pricey 를 빼면(100 MW) 모자란다. 그래서 둘 다 p_min 60 으로
+    돌고 120 - 80 = 40 MW 가 과잉발전으로 남는다.
     """
     cheap = make_generator(gen_id="cheap", p_max_mw=100.0, p_min_mw=60.0,
                            fuel_cost_krw_per_mwh=10_000)
@@ -193,9 +215,12 @@ def test_baseline_decommits_to_avoid_overgeneration(make_generator, make_input):
 
     by_id = {u.unit_id: u for u in result.units}
     assert by_id["cheap"].on == [True]
-    assert by_id["pricey"].on == [False]
-    assert by_id["cheap"].p_mw[0] == pytest.approx(80.0)
+    assert by_id["pricey"].on == [True]
+    assert by_id["cheap"].p_mw[0] == pytest.approx(60.0)
+    assert by_id["pricey"].p_mw[0] == pytest.approx(60.0)
+    assert result.surplus_mw == pytest.approx([40.0])
     assert validation.check_power_balance(result) == []
+    assert validation.check_reserve(result) == []
     assert validation.check_capacity(result, [cheap, pricey]) == []
 
 

@@ -405,7 +405,80 @@ $\Delta t = 1$h 이므로 $p_{g,t}$(MW)가 곧 발전량(MWh)이다. step 을 �
 
 배출계수 출처는 2.2 표 참고 (유류·무연탄은 출처 없는 값 — `[미정]`).
 
-- TODO: (보너스) 비용-탄소 가중합 / ε-constraint 로 Pareto Front
+### 6.1 탄소 상한 및 비용–탄소 표본 분석
+
+구현: `milp.py`, `pareto.py`, `POST /api/v1/dispatch/pareto`.
+기존 비용 최소 목적과 KPI는 기본값에서 유지한다. 탄소가격 가중합은 미구현이다.
+
+- 탄소 상한: $\sum_{g,t} e_g p_{g,t}\Delta t \le E_{cap}$, $\Delta t=1h$.
+- `objective_mode=carbon`은 내부 분석용 배출 최소 목적이다. 별도의 기동 배출은 없다.
+- 탄소 상한/탄소 최소 목적과 부하차단을 함께 허용하지 않는다.
+- `total_cost_krw`는 연료+기동+부하차단 페널티, `operating_cost_krw`는 연료+기동을 유지한다.
+- 목적함수 교차검증은 비용 목적에서 원, 탄소 목적에서 배출량을 재계산한다.
+
+Pareto는 입력을 한 번 로드하여 수요·설비·초기상태·예비율·수력·ESS 조건을 고정한다.
+비용 최소 기준 $E_{cost}$와 탄소 최소 $E_{min}$을 구한다. 탄소 최소값에 수치
+허용오차만 더한 상한 아래 비용을 재최소화하여 동점을 처리한다. 그 사이 상한 표본과
+사용자 감축 목표 $E_{cost}(1-r/100)$에서 비용을 최소화한다.
+기본 ESS 모드는 cost이며 combined는 거부한다. 종료 SOC 하한은 초기 SOC 이상이어야 한다.
+최대 감축률은 확인된 최적 끝점이 있을 때만 제공한다. 실패한 해는 비용·배출 null이며
+시간 초과·근사해는 상태를 남긴다. 중복·지배 점은 frontier에서 제외하되 모든 시도는 보존한다.
+유한 표본이며 완전한 Pareto 집합을 주장하지 않는다. 정확한 단조성 검증은 최적해에만 적용한다.
+전체 시간 예산은 solver와 다음 풀이 시작에 적용하며 빌드/응답 처리 때문에 소폭 초과 가능하다.
+
+### 6.2 기본 응답의 탄소 감축 계획
+
+구현: `pareto.reduce_to_target`, `service._carbon_reduction`,
+`POST /api/v1/dispatch/milp` 응답의 `carbon_reduction` 블록.
+
+기본 응답의 주 계획은 비용 최소 해다. 감축 계획은 같은 입력에 상한
+$E_{cap} = E_{cost}\,(1 - r/100)$ 을 걸고 다시 푼 **부가 블록**이며 주 계획도,
+비용 절감률 KPI도 대체하지 않는다. 과제 정량 기준에 탄소 항목이 없으므로
+(VPP_PROJECT_CONTEXT.md 4장) KPI 기준선은 비용 최소 해로 고정한다.
+
+- 기준 해를 재사용하므로 solve는 1회만 늘어난다. 목표가 불가능할 때만
+  `objective_mode=carbon`으로 1회 더 풀어 최대 감축률
+  $(E_{cost} - E_{min}) / E_{cost}$ 를 보고한다.
+- 두 풀이는 `config/carbon.yaml` 의 `reduction.time_limit_s` 예산을 공유하고
+  상대 gap은 0이다. 예산이 소진되면 계산하지 않고 그 사실을 notes에 남긴다.
+- 기본 목표 $r$ 은 `reduction.default_target_pct`(5%)이고 요청의
+  `carbon_reduction_target_pct`가 우선한다. `include_carbon_reduction=false`로 끈다.
+- 생략 조건: 기준 해가 없음 / `allow_load_shedding=true`(상한과 동시 사용 금지) /
+  요청에 `carbon_cap_ton`이 있음(상한 중복). 생략 이유는 응답 notes에 남긴다.
+- 감축 계획도 `validation.report`로 재검증하고 상한 검사를 더한다. 검증을 통과하지
+  못하면 감축률·비용을 null로 두고 status만 싣는다 — 0으로 채우지 않는다.
+- 지표: 감축률, 운영비 증가율, 감축 비용
+  $(C_{plan} - C_{cost}) / (E_{cost} - E_{plan})$ (원/tCO2), 발전원별 발전량·배출
+  변화, 유닛별 가동시간·기동 횟수 변화. `cost_reduction_pct`는 감축 계획을 같은
+  Rule-based baseline과 비교한 값이다 (감축 후에도 남는 절감률).
+- 계수 기준은 요청의 `carbon_accounting`을 그대로 따른다(기본 `configured`).
+  같은 응답의 `carbon` 블록과 기준이 같아야 한 화면에서 숫자가 어긋나지 않는다.
+- 응답시간은 `scripts/measure_dispatch_kpi.py --api-windows N`이 감축 off/on을
+  따로 기록한다. 10초 기준은 두 조건 모두에서 판정한다.
+
+### 6.3 배출계수의 범위
+
+기존 MILP는 `carbon_accounting=configured`로 generators.yaml의 기존 계수를 유지한다.
+새 분석의 기본 `lifecycle`은 `config/carbon.yaml`을 사용한다. docs/data_sources.md에
+기록된 IAEA CCNP 2022 / UNECE 2022 전과정 범위의 산술 중간값이며 **대표값을 선택한
+시나리오 가정**이다. 기존 0.991/0.549/0.01 값의 출처를 새 값과 동일하다고 간주하지 않는다.
+
+| 발전원 | 분석 계수 (tCO2eq/MWh) |
+|---|---:|
+| 유연탄 | 0.923 |
+| 무연탄 | 0.923 (전용 자료 없어 석탄 범위 대용) |
+| LNG | 0.458 |
+| 원자력 | 0.00575 |
+| 수력 | 0.0765 |
+
+범위는 **모델에 포함된 급전 가능 발전원**이다. 순수요에서 이미 뺀 태양광·풍력 등 고정
+재생발전의 전과정 배출을 포함하지 않는다. 따라서 계통 전체의 전과정 총량 또는 공식 감축
+실적이 아니다. 같은 입력끼리 고정 발전의 배출은 차이에서 상쇄되지만, 감축률 분모는
+급전 가능 발전원의 배출만이다. 직접 배출 계수로의 전환은 발전량 단위에 맞는 근거 확보 후
+별도 프로필로 추가한다. 모델 추정 감축과 실제 운영 감축을 구분한다.
+
+측정: `python scripts/measure_carbon_kpi.py --windows 3 --json /tmp/carbon.json`.
+기존 비용 KPI 스크립트와 분리하며, 여러 실측 수요 창을 현재 설비·연료비 조건으로 재계산한다.
 
 ## 7. 시나리오 생성 `[D]`
 

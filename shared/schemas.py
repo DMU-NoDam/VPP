@@ -282,6 +282,12 @@ class MilpRequest(BaseModel):
     use_ess: bool = True                       # false 면 ESS 없이 푼다 (전/후 비교용)
     ess_mode: Literal["cost", "peak_shaving", "combined"] | None = None  # None 이면 ess.yaml
     ess_peak_target_pct: float | None = Field(None, ge=0, lt=100)  # peak_shaving 목표
+    carbon_cap_ton: float | None = Field(None, ge=0, allow_inf_nan=False)
+    carbon_accounting: Literal["configured", "lifecycle"] = "configured"
+    # 기본 계획(비용 최소)은 그대로 두고 탄소 감축 계획을 같은 응답에 덧붙인다.
+    include_carbon_reduction: bool = True
+    # None 이면 config/carbon.yaml 의 reduction.default_target_pct (기본 5%)
+    carbon_reduction_target_pct: float | None = Field(None, gt=0, lt=100, allow_inf_nan=False)
     include_baseline: bool = True              # Rule-based 비교와 절감률을 같이 계산
     include_units: bool = True                 # 유닛 x 시간 급전값 (응답이 커진다)
     solver: SolverOptions | None = None
@@ -312,6 +318,12 @@ class MeritOrderEntry(BaseModel):
 
 
 class CarbonSummary(BaseModel):
+    accounting_basis: str = "configured_generator_factors"
+    factor_unit: str = "tCO2/MWh"
+    cap_ton: float | None = None
+    cap_slack_ton: float | None = None
+    cap_binding: bool | None = None
+    valid: bool = True
     total_ton: float
     hourly_ton: list[float]
     by_fuel_ton: dict[str, float]
@@ -362,6 +374,58 @@ class EssSummary(BaseModel):
     target_met: bool
 
 
+class CarbonUnitChange(BaseModel):
+    """감축 계획에서 유닛의 운전이 어떻게 바뀌었는지 (기준 = 비용 최소 계획)."""
+
+    unit_id: str
+    fuel: str
+    energy_mwh: float
+    energy_delta_mwh: float
+    on_hours: int
+    on_hours_delta: int
+    startups: int
+    startups_delta: int
+
+
+class CarbonReduction(BaseModel):
+    """같은 입력에서 배출 상한을 걸고 다시 푼 계획. 기본 계획을 대체하지 않는다.
+
+    과제 정량 기준에 탄소 항목은 없으므로(VPP_PROJECT_CONTEXT.md 4장) 응답의 주
+    계획과 비용 절감률 KPI 는 비용 최소 해를 유지하고, 이 블록만 감축 계획을 담는다.
+    """
+
+    target_pct: float                   # 기준 계획 대비 목표 감축률
+    cap_ton: float                      # 적용한 배출 상한
+    status: SolveStatus
+    valid: bool                         # 해가 있고 제약 재검증을 모두 통과했는지
+    optimal: bool
+    achieved: bool                      # 목표 감축률을 실제로 달성했는지
+    accounting_basis: str
+    factor_unit: str
+
+    reference_ton: float                # 비용 최소 계획의 배출량
+    plan_ton: float | None = None
+    reduction_pct: float | None = None
+    max_reduction_pct: float | None = None   # 목표 미달 시 현재 조건의 최대 감축률
+
+    reference_cost_won: float           # 비용 최소 계획의 운영비 (연료비 + 기동비)
+    plan_cost_won: float | None = None
+    cost_increase_pct: float | None = None
+    cost_reduction_pct: float | None = None  # 감축 계획의 Rule-based 대비 절감률
+    abatement_cost_krw_per_ton: float | None = None   # 1 tCO2 감축 비용
+
+    hourly_ton: list[float] = Field(default_factory=list)
+    by_fuel_ton: dict[str, float] = Field(default_factory=dict)
+    by_fuel_delta_mwh: dict[str, float] = Field(default_factory=dict)
+    by_fuel_delta_ton: dict[str, float] = Field(default_factory=dict)
+    unit_changes: list[CarbonUnitChange] = Field(default_factory=list)
+
+    ess: EssSummary | None = None
+    checks: list[CheckItem] = Field(default_factory=list)
+    elapsed_s: float
+    notes: list[str] = Field(default_factory=list)
+
+
 class MilpResponse(BaseModel):
     status: SolveStatus
     method: str = "milp"
@@ -373,6 +437,8 @@ class MilpResponse(BaseModel):
     units: list[UnitHour] | None = None
     merit_order: list[MeritOrderEntry]
     carbon: CarbonSummary
+    # 탄소 감축 계획 (기본 ON). 해가 없거나 분석을 생략하면 null — notes 에 이유를 남긴다
+    carbon_reduction: CarbonReduction | None = None
     ess: EssSummary | None = None         # use_ess: false 면 null
     constraints: list[CheckItem]          # 필수 제약 위반 검사 (해를 다시 검증한 결과)
     baseline: BaselineComparison | None = None
@@ -381,3 +447,57 @@ class MilpResponse(BaseModel):
     # 실제로 쓴 수요: request(직접 준 값) / forecast(forecast_api 예측) / data(수집 실측)
     demand_source: Literal["request", "forecast", "data"] = "data"
     notes: list[str]                      # 모델링 선택·가정·경고
+
+
+class ParetoRequest(MilpRequest):
+    """동일 입력의 비용·탄소 비교. 조건 검증은 service 계층에서 수행한다."""
+
+    carbon_accounting: Literal["configured", "lifecycle"] = "lifecycle"
+    points: int | None = Field(None, ge=2, le=20)
+    total_time_limit_s: float | None = Field(None, gt=0, le=120, allow_inf_nan=False)
+    reduction_targets_pct: list[float] = Field(default_factory=list, max_length=10)
+    include_units: bool = False
+    # 감축 점은 reduction_targets_pct 로 지정한다. 기본 MILP 의 감축 블록은 쓰지 않는다
+    include_carbon_reduction: Literal[False] = False
+
+
+class CarbonUnitOperation(BaseModel):
+    unit_id: str
+    fuel: str
+    energy_mwh: float
+    on_hours: int
+    startups: int
+    p_mw: list[float]
+
+
+class ParetoPoint(BaseModel):
+    label: str
+    status: SolveStatus
+    valid: bool
+    optimal: bool
+    cap_ton: float | None = None
+    carbon_ton: float | None = None
+    operating_cost_krw: float | None = None
+    reduction_pct: float | None = None
+    cost_increase_pct: float | None = None
+    fuel_energy_mwh: dict[str, float] = Field(default_factory=dict)
+    operations: list[CarbonUnitOperation] = Field(default_factory=list)
+    ess: EssSummary | None = None
+    checks: list[CheckItem] = Field(default_factory=list)
+    elapsed_s: float
+    notes: list[str] = Field(default_factory=list)
+
+
+class ParetoResponse(BaseModel):
+    state: Literal["complete", "partial", "infeasible", "error"]
+    timestamps: list[datetime]
+    accounting_basis: str
+    factor_unit: str
+    factors: dict[str, float]
+    reference: ParetoPoint | None = None
+    minimum: ParetoPoint | None = None
+    maximum_reduction_pct: float | None = None
+    points: list[ParetoPoint] = Field(default_factory=list)
+    frontier: list[ParetoPoint] = Field(default_factory=list)
+    elapsed_s: float
+    notes: list[str] = Field(default_factory=list)

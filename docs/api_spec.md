@@ -159,6 +159,10 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
 | `use_ess` | 기본 true. false 면 ESS 없이 푼다 (피크 전/후 비교의 "전") |
 | `ess_mode` | `cost`(기본) / `peak_shaving` / `combined`. 비우면 `config/ess.yaml`. 피크 5% KPI 는 `peak_shaving` 으로 본다 |
 | `ess_peak_target_pct` | `peak_shaving` 목표 감소율(%). 비우면 ess.yaml (5.0) |
+| `include_carbon_reduction` | 탄소 감축 계획을 같은 응답에 포함 (기본 true). solve 1회가 늘어난다 |
+| `carbon_reduction_target_pct` | 감축 목표(%, 0 초과 100 미만). 비우면 `config/carbon.yaml` 의 `reduction.default_target_pct`(5) |
+| `carbon_cap_ton` | 배출 상한(tCO2)을 직접 지정. 주면 감축 분석은 생략한다 |
+| `carbon_accounting` | `configured`(기본, generators.yaml 계수) / `lifecycle`(config/carbon.yaml). `carbon` 과 `carbon_reduction` 에 같이 적용된다 |
 | `include_baseline` | Rule-based 비교와 절감률 포함 (기본 true) |
 | `include_units` | 유닛 x 시간 급전값 포함 (29기 x 24h = 696행) |
 | `solver` | 요청별 time limit / MIP gap |
@@ -199,7 +203,32 @@ UC 포함 경제급전 MILP. 스키마는 `shared/schemas.py` 의 `MilpRequest` 
   "carbon": {
     "total_ton": 714512.2, "hourly_ton": [26823.7, 24817.0],
     "by_fuel_ton": { "nuclear": 3594.9, "bituminous_coal": 702087.9 },
-    "intensity_ton_per_mwh": 0.498
+    "intensity_ton_per_mwh": 0.498,
+    "accounting_basis": "configured_generator_factors", "factor_unit": "tCO2/MWh",
+    "cap_ton": null, "cap_slack_ton": null, "cap_binding": null, "valid": true
+  },
+  "carbon_reduction": {
+    "target_pct": 5.0, "cap_ton": 659674.3, "status": "optimal",
+    "valid": true, "optimal": true, "achieved": true,
+    "accounting_basis": "configured_generator_factors", "factor_unit": "tCO2/MWh",
+    "reference_ton": 694394.0, "plan_ton": 659674.3, "reduction_pct": 5.0,
+    "max_reduction_pct": null,
+    "reference_cost_won": 66329619482.1, "plan_cost_won": 70383603343.3,
+    "cost_increase_pct": 6.11, "cost_reduction_pct": 0.77,
+    "abatement_cost_krw_per_ton": 116763.2,
+    "hourly_ton": [30847.1, 28863.9],
+    "by_fuel_ton": { "bituminous_coal": 617321.3, "lng": 37351.4 },
+    "by_fuel_delta_mwh": { "bituminous_coal": -71605.6, "lng": 68035.3 },
+    "by_fuel_delta_ton": { "bituminous_coal": -70961.2, "lng": 37351.4 },
+    "unit_changes": [
+      { "unit_id": "coal_5", "fuel": "bituminous_coal", "energy_mwh": 58089.5,
+        "energy_delta_mwh": -58390.1, "on_hours": 10, "on_hours_delta": -7,
+        "startups": 1, "startups_delta": -1 }
+    ],
+    "ess": { "mode": "cost", "peak_reduction_pct": 0.0, "target_met": false },
+    "checks": [{ "name": "탄소 상한", "ok": true, "detail": "659674.265251 <= 659674.265251 t" }],
+    "elapsed_s": 2.61,
+    "notes": ["기준은 같은 입력·예비율·ESS 조건의 비용 최소 MILP 계획이다 (Rule-based 아님)"]
   },
   "ess": {
     "mode": "peak_shaving",
@@ -527,6 +556,95 @@ Two-Stage Stochastic 급전 계획과 VSS. 스키마: `shared/schemas.py` 의 `S
   "error": null
 }
 ```
+
+## 탄소 상한 및 Pareto 분석
+
+`POST /api/v1/dispatch/milp`의 선택 필드:
+
+```json
+{"carbon_cap_ton": 500000, "carbon_accounting": "lifecycle", "use_ess": true}
+```
+
+`carbon_cap_ton` 기본 null(제약 없음), 0 이상 유한 값. `carbon_accounting` 기본
+`configured`는 기존 generators.yaml 계수, `lifecycle`은 config/carbon.yaml 프로필이다.
+
+#### 기본 응답의 `carbon_reduction` 블록
+
+기본 MILP 응답에는 탄소 감축 계획이 함께 들어간다. 같은 입력·예비율·ESS 조건에서
+비용 최소 계획의 배출량 $E_{cost}$ 에 상한 $E_{cost}(1-r/100)$ 을 걸고 한 번 더 푼
+결과이며, **주 계획(비용 최소)과 비용 절감률 KPI를 대체하지 않는다**
+(docs/formulation.md 6.2).
+
+위 응답 예시의 `carbon_reduction` 은 2026-10-09 창을 뒤에 측정한 실행값이라, 같은
+예시의 `carbon.total_ton`(다른 날 실행)과 기준 배출량이 일치하지 않는다.
+
+| 필드 | 뜻 |
+|---|---|
+| `target_pct`, `cap_ton` | 목표 감축률과 적용한 배출 상한 |
+| `status`, `valid`, `optimal`, `achieved` | 풀이 상태, 제약 재검증 통과, 최적성, 목표 달성 |
+| `reference_ton`, `plan_ton`, `reduction_pct` | 기준·감축 계획 배출량과 실제 감축률 |
+| `max_reduction_pct` | 목표 미달 시 현재 조건의 최대 감축 가능률 (배출 최소 해 기준) |
+| `reference_cost_won`, `plan_cost_won`, `cost_increase_pct` | 운영비(연료+기동)와 증가율 |
+| `cost_reduction_pct` | 감축 계획의 Rule-based 대비 절감률 (`include_baseline` 일 때) |
+| `abatement_cost_krw_per_ton` | 1 tCO2 감축 비용 |
+| `by_fuel_delta_mwh`, `by_fuel_delta_ton`, `unit_changes` | 감축 수단 (석탄↓ / LNG↑, 유닛 운전 변화) |
+| `checks` | 감축 계획의 제약 재검증 + 탄소 상한 검사 |
+
+- 기본 목표는 `config/carbon.yaml` 의 `reduction.default_target_pct`(5%)이고
+  `include_carbon_reduction=false` 로 끈다. 끄면 블록이 null 이다.
+- 검증을 통과하지 못한 계획은 감축률·비용을 **null** 로 두고 status 만 싣는다.
+- 생략 조건(블록 null + `notes` 에 이유): 기준 해 없음, `allow_load_shedding=true`,
+  요청에 `carbon_cap_ton` 이 있는 경우.
+- 두 풀이는 `reduction.time_limit_s` 예산을 공유하고 상대 gap 0 으로 푼다.
+  10초 응답 KPI 는 `scripts/measure_dispatch_kpi.py --api-windows N` 이
+  감축 off/on 두 조건으로 측정한다.
+상한과 `allow_load_shedding=true` 조합은 422. 동일 산정 프로필끼리 비교해야 한다.
+응답 carbon에는 `accounting_basis`, `factor_unit`, `cap_ton`, `cap_slack_ton`,
+`cap_binding`, `valid`를 추가했다. 상한 없음/유효해 없음이면 slack/binding은 null이다.
+기존 응답 숫자 필드는 하위 호환을 위해 유지하지만 `valid=false`는 배출 0 실적이 아니다.
+
+`POST /api/v1/dispatch/pareto`는 비용 최소 계획 대비 탄소 감축 비용을 여러 목표에서
+비교한다 (기본 MILP 의 감축 블록은 한 점만 계산한다). 여러 번 푸는 분석이므로 대시보드
+분석 상세에서 사용자가 요청할 때만 호출한다. `include_carbon_reduction` 은 false 고정이며
+감축 점은 `reduction_targets_pct` 로 지정한다. 기본 `carbon_accounting` 은 `lifecycle`
+이므로, 기본 MILP(`configured`)와 숫자를 나란히 볼 때는 같은 값을 명시해야 한다.
+
+```json
+{
+  "horizon_h": 24,
+  "use_ess": true,
+  "ess_mode": "cost",
+  "carbon_accounting": "lifecycle",
+  "points": 5,
+  "total_time_limit_s": 30,
+  "reduction_targets_pct": [5, 10]
+}
+```
+
+MilpRequest의 수요/시각/유닛/예비율/수력/ESS 입력을 사용한다. 데이터는 한 번 로딩한다.
+기본 accounting은 lifecycle. points는 2~20(끝점 포함 목표 표본 수), 총 시간은 최대 120초,
+감축 목표는 0~100%, 최대 10개. 생략된 표본 수·시간 예산은 config/carbon.yaml을 따른다.
+최소 배출 해 동점 처리와 감축 목표 풀이 때문에 실제 호출 횟수는 points보다 많을 수 있다.
+Pareto는 gap=0으로 계산한다. 요청 solver 시간 제한은 각 풀이에도 적용한다.
+`allow_load_shedding=true`, 외부 carbon_cap_ton, ESS combined, 초기보다 낮은 종료 SOC
+하한은 422이다. Rule-based baseline 및 include_units 플래그는 이 분석에 사용하지 않는다.
+
+응답:
+
+- `state`: complete / partial / infeasible / error. 불가능한 개별 감축 목표는 전체 오류가 아니다.
+- `timestamps`, `accounting_basis`, `factor_unit`, `factors`: 고정된 기간과 배출계수.
+- `reference`: 같은 ESS 조건의 비용 최소 MILP. 기존 화면의 Rule-based와 다른 기준이다.
+- `minimum`: 최소 배출 상한에서 비용 동점 처리한 계획.
+- `maximum_reduction_pct`: 최적 끝점이 확인된 경우의 감축 가능률, 미확인/분모 0이면 null.
+- `points`: 모든 계산 시도. 각 점에 status/valid/optimal, cap_ton, carbon_ton,
+  operating_cost_krw, reduction_pct, cost_increase_pct, fuel_energy_mwh, operations,
+  ess, checks, elapsed_s, notes 포함. operations는 유닛별 발전량·가동시간·기동횟수·출력 배열.
+- `frontier`: 유효 표본 중 중복/지배 점을 제외한 목록. 전체 Pareto 집합이 아니다.
+- `elapsed_s`, `notes`: 풀이 시간과 해석 조건. 시간 예산은 모델 빌드 등으로 소폭 초과 가능.
+
+infeasible/해 없음/검증 실패한 점의 비용·배출·변화율은 null, 발전량과 운전 목록은 비어 있다.
+HTTP 200은 계산 결과의 전달을 뜻하며 최적성은 각 점의 status/optimal로 확인한다.
+잘못된 입력 422, 설정 오류 500, solver 미설치 503이다.
 
 ## GET /api/v1/dispatch/base
 
