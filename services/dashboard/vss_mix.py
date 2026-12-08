@@ -28,11 +28,26 @@ COLOR = {
 DAY = "낮"
 NIGHT = "저녁·밤"
 DAY_HOURS = tuple(range(7, 19))
-EXPECTED = "평균"  # 시나리오 선택지: 확률 가중 평균(= 기준 예측)
+# 시나리오 선택지 가운데 = 기준 예측. v4 는 확률 가중 평균이 예측보다 높아 (과거 오차가 위로 치우침)
+# "평균" 이 아니라 "예측" 이라 부른다
+EXPECTED = "예측"
+
+
+def pick_source(live: dict | None, snapshot: dict | None) -> tuple[dict | None, dict]:
+    """보여 줄 결과와 출처. 서버 결과(GET /dispatch/stochastic/mix/latest)에 result 가 있으면 그것,
+    없으면 (계산 전·꺼짐·응답 없음) 저장소 스냅샷 vss_mix.json.
+
+    출처: {"kind": "live", "state": 서버 상태, "computed_at": 계산 시각} 또는 {"kind": "snapshot"}.
+    서버가 새 계획일을 계산 중(running)이거나 실패(error)해도 이전 result 가 있으면 그걸 보여 준다.
+    """
+    if live and live.get("result"):
+        return live["result"], {"kind": "live", "state": live.get("state"),
+                                "computed_at": live.get("computed_at")}
+    return snapshot, {"kind": "snapshot"}
 
 
 def load(path: Path = DATA_PATH) -> dict | None:
-    """측정 결과 JSON. 없으면 None."""
+    """저장소 스냅샷 JSON (scripts/measure_vss_mix.py 결과). 없으면 None."""
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
@@ -61,20 +76,36 @@ def baseline(data: dict) -> dict | None:
 
 
 def scenario_label(scenario_id: str) -> str:
-    """"D+06" → "+6%"."""
+    """v4 "U+1.27" → "+1.27배" (90% 구간 반폭의 배수), v3 "D+06" → "+6%"."""
+    if scenario_id.startswith("U"):
+        return f"{float(scenario_id[1:]):+.2f}배"
     return f"{int(scenario_id[1:]):+d}%"
 
 
 def scenario_options(data: dict) -> list[str]:
-    """선택지: 낮은 수요부터, 가운데에 평균."""
+    """선택지: 낮은 수요부터, 가운데에 예측."""
     labels = [scenario_label(s["id"]) for s in data["scenarios"]]
     low = [x for x in labels if x.startswith("-")]
     high = [x for x in labels if x.startswith("+")]
     return low + [EXPECTED] + high
 
 
+def scenario_caption(data: dict) -> str:
+    """시나리오 설명 한 줄 (생성기·확률·기상 조건). 생성기 키가 없는 옛 파일은 v3."""
+    probs = [s["probability"] for s in data["scenarios"]]
+    n = len(probs)
+    weather = {"forecast": "전날 기상 예보", "observed": "관측 기상"}.get(
+        data.get("weather_input"), "기상 조건 기록 없음")
+    if data.get("generator", "v3") == "v4":
+        what = (f"수요 시나리오 {n}개 = 예측 + u x 90% 구간 반폭, u·확률은 과거 예측 오차 분포 "
+                f"(확률 {min(probs) * 100:.1f}~{max(probs) * 100:.1f}%)")
+    else:
+        what = f"수요 시나리오 {n}개 = 예측 ±단계, 확률 각 {probs[0]:g}"
+    return f"{what} · 예측 구간 기상: {weather}"
+
+
 def scenario_demand(data: dict, choice: str) -> list[float]:
-    """선택한 시나리오의 시간별 수요. 평균이면 기준 예측."""
+    """선택한 시나리오의 시간별 수요. 예측이면 기준 예측."""
     if choice == EXPECTED:
         return list(data["base"]["demand_mw"])
     s = next(s for s in data["scenarios"] if scenario_label(s["id"]) == choice)
@@ -82,7 +113,7 @@ def scenario_demand(data: dict, choice: str) -> list[float]:
 
 
 def scenario_result(row: dict | None, choice: str) -> dict | None:
-    """선택한 시나리오의 비용·부하차단. 평균이거나 결과가 없으면 None."""
+    """선택한 시나리오의 비용·부하차단. 예측이거나 결과가 없으면 None."""
     if row is None or not row.get("scenarios") or choice == EXPECTED:
         return None
     return next((s for s in row["scenarios"] if scenario_label(s["id"]) == choice), None)
@@ -169,6 +200,10 @@ def view_model(data: dict) -> dict:
         "blocks": list(blocks),
         "scenarios": options,
         "expected": EXPECTED,
+        # 시나리오 확률 (v4 는 서로 다르다). 생성기·기상 조건이 없는 옛 파일은 v3·알 수 없음
+        "probability": {scenario_label(s["id"]): s["probability"] for s in data["scenarios"]},
+        "generator": data.get("generator", "v3"),
+        "weather_input": data.get("weather_input"),
         "demand": {b: {c: _mean(scenario_demand(data, c), hours(b, n)) for c in options}
                    for b in blocks},
         "peak_net_mw": peak_net,
@@ -207,10 +242,13 @@ def comparison_frame(data: dict) -> pd.DataFrame:
 
 
 def extremes(frame: pd.DataFrame) -> tuple[pd.Series | None, pd.Series | None]:
-    """(VSS 가 가장 많이 오른 조합, 가장 많이 내린 조합) — 정상 조합 중, 기준 제외."""
-    ok = frame[(frame["상태"] == "정상") & (frame["조합"] != " + ".join(GROUP_ORDER))]
-    ok = ok.dropna(subset=["기준 대비(%p)"])
+    """(VSS 가 가장 높은 조합, 가장 낮은 조합) — 공급이 정상인 조합 중 (기준 포함).
+
+    공급 부족 조합은 VSS 가 정전 비용에서 나와 비교 의미가 없어 뺀다.
+    정상 조합이 하나면 둘 다 그 조합.
+    """
+    ok = frame[frame["상태"] == "정상"].dropna(subset=["VSS(%)"])
     if ok.empty:
         return None, None
-    ok = ok.sort_values("기준 대비(%p)", ascending=False)
+    ok = ok.sort_values("VSS(%)", ascending=False)
     return ok.iloc[0], ok.iloc[-1]

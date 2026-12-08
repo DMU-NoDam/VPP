@@ -57,7 +57,7 @@ vss_target:
   source: 과제 원문 성능 기준표 "Stochastic VSS ≥ 3%"
 
 # ── POST /dispatch/stochastic 요청 기본값 (main.py) ───────────────────────────
-# 요청에서 값을 비우면(null) 아래 값을 쓴다. seed·시나리오 수는 scenario_generator 의 값을 쓴다.
+# 요청에서 값을 비우면(null) 아래 값을 쓴다. 시나리오 단계 수·폭은 scenario_generator 의 값을 쓴다.
 
 request_defaults:
   reserve_ratio:
@@ -74,8 +74,8 @@ request_defaults:
       [가정] 1단계 고정 예비력. 전력시장운영규칙 별표3 의 운영예비력(주파수제어 700 + 1차 1,000
       + 2차 1,400 + 3차 1,400 = 4,500MW) 중 주파수제어 예비력 700MW 만 건다. 불확실성은 시나리오로
       직접 다루므로 나머지 단계는 걸지 않았다. 예비력을 키울수록 VSS 는 줄어든다
-      (formulation.md 8.2 스윕: 0MW 8.18%, 700MW 4.83%, 1,700MW 2.56%,
-      3,100MW 1.18%, 4,500MW 0.16%. 저장소 코드로 다시 잰 700MW 평균은 4.51%)
+      (formulation.md 8.2 스윕, v2 생성기 시점 측정: 0MW 8.18%, 700MW 4.83%, 1,700MW 2.56%,
+      3,100MW 1.18%, 4,500MW 0.16%. 저장소 코드로 다시 잰 700MW 평균은 4.51%. v4 로는 다시 재지 않았다)
   shed_penalty:
     value: 3093000
     unit: KRW/MWh
@@ -89,7 +89,7 @@ request_defaults:
     source: >-
       제한 없음 (null). 과제 원문의 10초 기준(L281)은 MILP API 에만 해당하고
       Stochastic 응답시간 기준은 원문에 없다. 시간 제한에 걸리면 해가 나빠져 VSS 를 믿을 수 없다
-      (2026-11-02 측정: 25기 x 시나리오 10개, RP·EV·EEV 합계 55~64초)
+      (2026-11-02 v2 시나리오 측정: 25기 x 10개, RP·EV·EEV 합계 55~64초. v4 로는 21기 7~15초, 2026-12-02)
   mip_gap:
     value: 0.005
     unit: ratio
@@ -100,18 +100,10 @@ request_defaults:
 # 그래서 서버가 켜질 때와 refresh_interval 마다 백그라운드로 한 번 풀어 두고
 # GET /api/v1/dispatch/stochastic/latest 로 마지막 결과를 내준다.
 # forecast_api 가 응답하지 않아 base_profile 로 계산한 결과면 retry_interval 마다 다시 시도한다.
-# 조건은 formulation.md 8.2 측정표의 seed 1 과 같다 (당일 기동 없음, 예비력 700MW, K 3,093원/kWh).
+# 당일 기동 없음, 예비력 700MW, K 3,093원/kWh. 시나리오는 scenario_generator 기본값 (v4, 10개).
 
 precompute:
   enabled: true
-  seed:
-    value: 1
-    unit: "-"
-    source: formulation.md 8.2 측정표의 seed 1 과 같은 조건
-  n_scenarios:
-    value: 10
-    unit: count
-    source: 과제 원문 "시나리오 최소 10개"
   reserve_ratio:
     value: 0.0
     unit: ratio
@@ -129,13 +121,18 @@ precompute:
     unit: s
     source: 제한 없음 (null). request_defaults.time_limit 과 같은 이유
   mip_gap:
-    value: 0.001
+    value: 0.0001
     unit: ratio
-    source: formulation.md 3장 측정표와 같은 풀이 조건
+    source: >-
+      [근거] 0.1% 로 풀면 평균 계획(EV) 이 덜 최적인 해로 끝나 EEV·VSS 가 크게 흔들린다 (2026-12-03 계획일 12/3:
+      EV 0.02% 차이에 EEV 30억 차이, VSS 13.30% ↔ 11.19%). scripts/measure_vss_mix.py 와 같은 0.01% 로 둔다
+      (구분하려는 가장 작은 VSS 차이 0.1%p ÷ 10). VSS 를 맞추려는 값이 아니다 (D 결정 2026-12-03)
   refresh_interval:
-    value: 24
+    value: 1
     unit: h
-    source: "[가정] 하루 한 번 갱신"
+    source: >-
+      [가정] 1시간마다 다시 푼다 (1회 약 20초). 실시간 계획일은 결정 시각(전날 11시) 이 지나야 다음 날로
+      넘어가므로, 하루 한 번이면 서버를 켠 시각에 따라 하루 늦은 계획을 계속 보여 준다 (D 결정 2026-12-03)
   retry_interval:
     value: 5
     unit: min
@@ -143,95 +140,113 @@ precompute:
       [가정] 기준 예측이 base_profile 로 폴백한 결과면 이 간격으로 forecast_api 를 다시 불러 보고,
       응답이 오면 그때 다시 푼다. forecast_api 를 막 띄운 직후 첫 호출이 forecast.timeout(30초)에
       걸려 폴백한 적이 있다 (2026-11-12, 그때 VSS 2.21%)
+  mix_enabled:
+    value: true
+    unit: "-"
+    source: >-
+      발전원 조합 15개 VSS (대시보드 Two-Stage 탭) 도 서버가 푼다. VSS 타일의 기준 예측 계획일이 바뀔 때만
+      다시 푼다 (15 조합 x RP·EV·EEV·WS 로 5분쯤). false 면 대시보드는 vss_mix.json 스냅샷을 읽는다
+  mix_time_limit:
+    value: 120
+    unit: s
+    source: >-
+      [가정] 조합별 문제당 시간 제한 (scripts/measure_vss_mix.py 에 코드로 있던 값을 옮겼다). 공급 부족
+      조합도 20초 안에 끝났다 (2026-12-03 측정)
 
 # ── 시나리오 생성기 (scenarios.py, POST /scenarios) ───────────────────────────
-# forecast_api 의 예측과 90% 예측구간에서 출발한다 (formulation.md 7절).
-#   σ_t = (구간 반폭 m_t / z) x sigma_scale,  z = 정규분포 양측 pi_confidence 분위 (90% → 1.645)
-#   표본 = 예측 + σ_t x (단위분산 AR(1)),  축약 = fast forward selection
-# 기준 예측에 구간이 없으면 (base_profile 폴백) fallback_sigma (%) x 예측값을 σ 로 쓴다.
+# forecast_api 의 Day-ahead 예측에서 출발해 수요만 흔든다. 태양광·풍력은 예측 그대로 (formulation.md 7절).
+#   v4: 수요 = 예측 + u_s x m_t (m_t = forecast_api 90% 구간 반폭). u_s 와 확률은 과거 계획일의
+#       u_day = mean_t (실제 - 예측) / m_t 를 v4_bin_edges 로 나눈 칸의 평균·비율 (v4_table 파일).
+#       기준 예측에 m_t 가 없으면 (base_profile 폴백) v3 로 폴백한다.
+#   v3: 수요 x (1 ± demand_step_pct x k / 100), k = 1..demand_steps, 확률 균등 (이전 방식).
 
 scenario_generator:
   # POST /scenarios, /dispatch/stochastic 요청에서 값을 비우면 쓰는 값
-  n_scenarios:
-    value: 10
-    unit: count
-    source: 과제 원문 "시나리오 최소 10개"
-  n_samples:
-    value: 300
-    unit: count
-    source: "[가정] 축약 전 표본 수. 거리 행렬이 n² 이라 2000 이하로 제한"
-  seed:
-    value: 42
+  generator:
+    value: v4
     unit: "-"
-    source: "[가정] 재현용 고정 seed (미리 계산의 seed 1 과 다르다)"
-  sigma_scale:
-    value: 1.0
+    source: "v4 (예측구간 x 과거 오차 분포) / v3 (수요 ±단계, 균등 확률). formulation.md 7절"
+
+  # v4 (scripts/build_scenario_v4.py 가 v4_table 을 만든다. 생성기는 읽기만 한다)
+  v4_table:
+    value: scenario_v4.json
     unit: "-"
-    source: "[가정] σ 배율. 1 = forecast_api 90% 구간 그대로. 민감도 분석용"
-  demand_ar:
-    value: 0.9
+    source: "config/ 안의 파일 이름. build_scenario_v4.py 의 결과"
+  v4_period:
+    value: {start: "2025-12-01", end: "2026-11-30"}
+    unit: date
+    source: >-
+      [근거] u_day 를 구하는 과거 계획일 (양 끝 포함, 최근 12개월 — D 결정 2026-12-02). 모델이 학습하지 않은
+      날이어야 하므로 v4_forecast_model 의 월별 백테스트 모델을 쓴다. 끝 = 실측 수요가 24시간 다 있는
+      마지막 날까지 중 백테스트 모델이 있는 12개월 (2025-12 ~ 2026-11 모델, 2026-12-02 측정). 이전 표는 서빙 모델의 test 구간 2026-10-26 ~ 12-01 (37일) 이었다
+  v4_forecast_model:
+    value: backtest_monthly
     unit: "-"
     source: >-
-      [미정] 수요 오차의 시간 상관 AR(1) 계수 (이전 생성기 값 승계). forecast_api 응답에는 시점 간
-      상관이 없다. B 의 백테스트 잔차 시계열로 추정해 교체한다
-  solar_ar:
-    value: 0.7
+      backtest_monthly = 그 날이 속한 달의 forecast_api 백테스트 수요 LSTM (models/backtest_lstm.py, 그 달 1일
+      전날 11시까지만 학습, 4주 calib 로 m_t). serving = 지금 서빙 모델 (학습 마감 이후 날에만 맞다).
+      매달 다른 모델이라 "지금 모델 한 개" 가 아니라 "이 구조의 Day-ahead 오차 분포" 다
+  v4_bin_edges:
+    value: [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
+    unit: "m_t 배"
+    source: >-
+      [가정] u_day 칸의 안쪽 경계 (양 끝은 -∞, +∞ → 10칸). 0.25 간격, 0 중심 대칭. 12개월 (365일) 분포
+      (-2.61 ~ +2.54, 5%·95% 분위 -0.98·+1.31) 를 본 뒤 양 끝 칸에 날이 몰리지 않게 정했다 (D 결정 2026-12-02,
+      칸별 17·24·37·39·56·49·49·32·23·39일). 이전 0.2 간격 (-0.6 ~ 1.0) 은 37일 표용이었고 365일에서는 맨 아래
+      칸에 63일이 몰렸다. VSS 결과를 보고 고른 값이 아니다. 칸은 [아래, 위) — 경계값은 위 칸에 든다
+  v4_probability:
+    value: weighted
     unit: "-"
-    source: "[미정] 태양광 오차의 시간 상관 AR(1) 계수 (이전 생성기 solar_hourly_ar 승계). 교체 방법은 demand_ar 와 같다"
-  wind_ar:
-    value: 0.85
-    unit: "-"
-    source: "[미정] 풍력 오차의 시간 상관 AR(1) 계수 (이전 생성기 값 승계). 교체 방법은 demand_ar 와 같다"
+    source: >-
+      weighted = 계획일과 시기 (·기온·수요) 가 비슷한 날일수록 크게 센다 (계획일마다 생성기가 계산).
+      uniform = 365일 같은 무게 (표의 bins, 2026-12-03 까지의 방식). 지난 1년 각 날을 뺀 평가에서
+      CRPS 균등 1,512 → 시기 30일 1,307 MW (같은 날 짝 차이 -205 ± 30). formulation.md 7.3
+  v4_weight_s_day:
+    value: 30.0
+    unit: day
+    source: >-
+      [근거] 시기 무게 폭 (연도를 뺀 달·일 거리, 원형). 후보 15·30·60일 중 CRPS 로 비교: 15일 1,301,
+      30일 1,307, 60일 1,337 MW. 15일과 30일 차이 -6 ± 8 MW 는 오차 범위 안이고 30일이 n_eff 74
+      (15일 37), 90% 적중 78.7% (75.4%) 라 30일 (D 결정 2026-12-03). VSS 로 고른 값이 아니다
+  v4_weight_s_temp:
+    value: null
+    unit: "℃"
+    source: >-
+      [근거] 기온 무게 폭 (그날 전날 기온 예보 일평균 차). null = 끔. 3·5℃ 를 켜면 CRPS 가 오차 범위 안
+      (시기 30일 대비 5℃ -4 ± 6 MW) 이고 1년 중 n_eff 최솟값이 13·25 로 30 미만 — 기온은 시기와 겹친다
+      (상관 u_day +0.54 이지만 계절 정보). 켜려면 표에 temperature_c 가 있어야 한다
+  v4_weight_s_peak:
+    value: null
+    unit: MW
+    source: >-
+      [근거] 수요 무게 폭 (그날 전날 예측 피크 차, 실측 피크 아님). null = 끔. 4,000·6,000·8,000 MW 모두
+      CRPS 가 오차 범위 안 (8,000 MW -9 ± 8) 이고 n_eff 최솟값 6·12·17 로 30 미만
+
+  # v3
+  demand_steps:
+    value: 5
+    unit: count
+    source: >-
+      [가정] D 설계 (2026-11-25). 위·아래로 5단계씩 → 시나리오 10개 (과제 원문 "시나리오 최소 10개")
+  demand_step_pct:
+    value: 2.0
+    unit: "%"
+    source: "[가정] D 설계 (2026-11-25). 단계당 수요 변화폭. 5단계면 ±2·4·6·8·10%"
   solar_capacity:
     value: 12000.0
     unit: MW
-    source: 과제 원문 L222 "발전원별 파라미터 참조 (EPSIS 통계 기반 예시)" 태양광 용량. 시나리오 출력 상한(클립)
+    source: >-
+      과제 원문 L222 "발전원별 파라미터 참조 (EPSIS 통계 기반 예시)" 태양광 용량.
+      시나리오 생성에는 쓰지 않는다 (scripts/measure_vss_mix.py 의 발전원 용량 표시용)
   wind_capacity:
     value: 8000.0
     unit: MW
     source: >-
-      [미정] 풍력 출력 상한(클립). base_profile.wind_mw 가 KPX renewable(풍력+기타 재생, 실측 최대 5.1GW)
-      이라 그에 맞춘 값이다. forecast_api 의 wind 는 풍력 단독(설비 약 2.8GW)이라 이 상한에 닿지 않는다.
+      [미정] 풍력 용량. 시나리오 생성에는 쓰지 않는다 (scripts/measure_vss_mix.py 의 발전원 용량 표시용).
+      base_profile.wind_mw 가 KPX renewable(풍력+기타 재생, 실측 최대 5.1GW) 이라 그에 맞춘 값이다.
       EPSIS 설비용량으로 교체 필요 (A 에게 자료 요청)
 
-  # σ 환산
-  pi_confidence:
-    value: 0.90
-    unit: ratio
-    source: >-
-      forecast_api 예측구간의 신뢰수준 (services/forecast_api/models/saved/*_pi.json "confidence": 0.9, B).
-      conformal 구간 반폭 = |오차| 의 90% 분위라, 오차가 평균 0 정규분포면 반폭 = 1.645σ
-  fallback_sigma:
-    value:
-      demand: 2.5
-      solar: 10.0
-      wind: 25.0
-    unit: "%"
-    source: >-
-      [미정] 기준 예측에 구간이 없을 때(base_profile 폴백)만 쓰는 σ (예측값 대비).
-      이전 생성기의 수요 σ·태양광 흐림·풍력 σ 값을 그대로 옮겼다
-
-  # 축약 (fast forward selection)
-  band_percentiles:
-    value: [5, 50, 95]
-    unit: percentile
-    source: "[가정] 응답 밴드(p5/p50/p95)"
-
-  # 사후 라벨 기준 (기준 예측 대비 일간 에너지 편차)
-  label_demand:
-    value: 1.5
-    unit: "%"
-    source: "[가정] |수요 편차| 이상이면 고수요/저수요"
-  label_solar:
-    value: 15
-    unit: "%"
-    source: "[가정] 태양광 편차가 -이 값 이하면 흐림, +이 값 이상이면 맑음 (오차가 대칭이라 대칭 기준)"
-  label_wind:
-    value: 20
-    unit: "%"
-    source: "[가정] |풍력 편차| 이상이면 강풍/약풍"
-
-  # 생성 결과 검사 (formulation.md 7.6)
+  # 생성 결과 검사 (formulation.md 7.4)
   check_min_scenarios:
     value: 10
     unit: count
@@ -243,29 +258,15 @@ scenario_generator:
   check_demand_bias:
     value: 1.0
     unit: "%"
-    source: "[가정] 표본 평균 수요 vs 기준 예측 허용 편향"
-  check_pi_coverage_tol:
-    value: 3.0
-    unit: "%p"
     source: >-
-      [가정] 표본 수요가 forecast_api 90% 구간 안에 드는 비율의 허용 오차.
-      목표 비율은 sigma_scale 에 맞춰 2Φ(z/scale) - 1 (scale 1 이면 90%).
-      시간 상관(AR 0.9) 때문에 표본 300개의 적중률도 1%p 안팎 흔들린다 — 2%p 로는 seed 60개 중 2개가
-      실패했다 (2026-11-03 측정)
-  check_net_energy_keep:
-    value: 1.0
-    unit: "%"
-    source: "[가정] 축약 전후 일간 순부하 기대값 허용 차이"
-  check_tail_upper:
-    value: 90
-    unit: percentile
+      [가정] 확률 가중 평균 수요 vs 기준 예측 허용 편향. v3 는 위·아래 대칭이라 정상이면 0,
+      v4 는 과거 오차가 위로 치우쳐 (12개월 표 E[u] +0.080) 0 이 아니다 (11/3 +0.44%)
+  check_min_n_eff:
+    value: 30
+    unit: count
     source: >-
-      [가정] 상방 꼬리 보존: 최대 피크 ≥ 표본 피크의 이 분위. forward selection 은 꼬리를 일부러
-      남기지 않으므로 실패할 수 있다 — 결과를 그대로 보고한다
-  check_tail_lower:
-    value: 10
-    unit: percentile
-    source: "[가정] 하방 꼬리 보존: 최저 순부하 ≤ 표본 최저의 이 분위. check_tail_upper 와 같은 주의"
+      [가정] v4 weighted 의 유효 표본 수 (Σw)²/Σw² 경고 기준 (D 지시 2026-12-03). 아래면 generator_note 와
+      로그에 경고하고 checks 에 실패로 남긴다 (멈추지는 않는다)
 
   # 폴백 기준 예측. 요청의 base 가 null 이고 forecast_api 도 실패하면 쓴다 (아래 forecast 블록).
   base_profile:
@@ -318,6 +319,96 @@ forecast:
     value: 30
     unit: s
     source: "[가정] forecast_api 응답 대기 (2026-11-02 로컬 측정 0.4~1.8초). 넘으면 base_profile 로 폴백"
+
+  # 예측 구간 기상 (수요 Day-ahead). forecast_api 는 기본으로 예측 시각의 "관측" 기상을 예보 대용으로
+  # 쓴다 — 계획일 날씨를 미리 아는 셈이라 오차가 작게 잡힌다. forecast 면 전날 예보를 받아
+  # 요청의 weather_override 로 넘긴다 (weather_forecast.py). 예보를 못 받으면 관측으로 폴백하고
+  # 기준 예측의 weather_input 에 적는다.
+  weather_input:
+    value: forecast
+    unit: "-"
+    source: "forecast (전날 기상 예보) / observed (관측값을 예보 대용, 이전 방식). D 결정 2026-12-02"
+  plan_day_basis:
+    value: demand
+    unit: "-"
+    source: >-
+      demand = 수요 데이터 기준 계획일 (보통 내일, 실시간). 태양광·풍력 실측(KPX 연료원별 거래량)은 약 4주 늦게
+      들어와서, all (세 target 공통 데이터 기준) 이면 계획일이 한 달 전이 된다. demand 면 태양광·풍력을
+      renewable_model + 전날 예보로 예측하고, 실패하면 all 로 폴백한다 (D 결정 2026-12-03)
+  renewable_model:
+    value: lightgbm
+    unit: "-"
+    source: >-
+      [근거] plan_day_basis=demand 일 때 태양광·풍력 모델. 과거 발전량을 쓰지 않는 direct LightGBM.
+      2026-12-03 비교 (계획일 9/28~11/4, 38일, 둘 다 전날 예보 기상): 태양광 nMAE 2.17% (LSTM + 실측 2.06%),
+      풍력 8.78% (LSTM + 실측 9.23%) — 실측 없이도 거의 같다
+  weather_forecast_url:
+    value: https://previous-runs-api.open-meteo.com/v1/forecast
+    unit: "-"
+    source: Open-Meteo Previous Runs API (무료, 키 없음). 과거 모델 실행의 예보를 리드 1~7일로 보관
+  weather_forecast_lead:
+    value: 2
+    unit: day
+    source: >-
+      [근거] Open-Meteo 문서: _previous_day2 = 그 시각 48시간 전에 예측한 값. 계획일 0~23시 예보가 모두
+      전날 11시(결정 시각) 이전에 나온 것이라 미래 정보를 쓰지 않는다. 실제 리드(13~36시간)보다
+      오래된 예보라 오차가 조금 크게 잡힌다 (D 결정 2026-12-02, 24시간 전 예보는 12~23시가 결정 시각 뒤)
+  weather_forecast_timeout:
+    value: 30
+    unit: s
+    source: "[가정] Open-Meteo·collector 응답 대기"
+  weather_forecast_retries:
+    value: 3
+    unit: count
+    source: >-
+      [가정] Open-Meteo 조회 시도 횟수. 365일 확률표 계산 중 한 번 시간 초과로 멈춘 적이 있다 (2026-12-02)
+  weather_forecast_retry_wait:
+    value: 5
+    unit: s
+    source: "[가정] 다시 시도하기 전 대기"
+  weather_stations:
+    value:
+      108: [37.566, 126.9784]
+      165: [34.8128, 126.3918]
+      156: [35.1547, 126.9156]
+      146: [35.8248, 127.148]
+      129: [36.7817, 126.4522]
+      136: [36.568, 128.7297]
+      143: [35.871, 128.6012]
+      100: [37.6876, 128.7606]
+      277: [36.4137, 129.37]
+      252: [35.2781, 126.5118]
+    unit: deg
+    source: >-
+      [근거] Open-Meteo Geocoding API (GeoNames) 의 지명 좌표 [위도, 경도], 2026-12-02 조회.
+      108 Seoul(1835848), 165 Mokpo(1841066), 156 Gwangju(1841811), 146 Jeonju(1845457),
+      129 Seosan City(1835895), 136 Andong(1846986), 143 Daegu(1835329), 100 Daegwallyeong(1835322),
+      277 Yeongdeok(1832578), 252 Yeonggwang(1832501). 기상청 관측소 좌표가 아니라 그 지명의 좌표다
+      ([가정] 예보 격자가 약 10km 라 차이가 작다). 기상청 지점정보 API(stn_inf)는 활용 신청이 안 돼 403
+  temperature_stations:
+    value: [108, 165, 156, 146, 129, 136, 143, 100, 216, 277, 185, 188, 252]
+    unit: "-"
+    source: >-
+      forecast_api 수요 기온 = 이 13개 지점 평균 (collector kma_weather.STATION_IDS, forecast_api
+      data_client.get_weather). 216 태백·185 고산·188 성산은 좌표가 없어 (지명 검색 실패, D 결정
+      "좌표 없이 진행") 예보 기온 = weather_stations 평균 + temperature_offset 보정
+  irradiance_stations:
+    value: [108, 165, 156, 146, 129, 136, 143]
+    unit: "-"
+    source: forecast_api 수요 일사량 = 이 태양광 7개 지점 평균 (data_client.SOLAR_STATIONS). 모두 좌표 있음
+  wind_stations:
+    value: [100, 216, 277, 185, 188, 252]
+    unit: "-"
+    source: >-
+      forecast_api 풍력 기상 = 이 6개 지점 풍속 (data_client.WIND_STATIONS). 216 태백·185 고산·188 성산은 좌표가
+      없어 예보 = 좌표 있는 풍력 지점 예보 평균 + temperature_offset_days 관측의 지점 차이 (시간대별)
+  temperature_offset_days:
+    value: 28
+    unit: day
+    source: >-
+      [가정] 보정값 = 결정 시각 이전 이 기간 관측의 (13지점 평균 - 좌표 있는 지점 평균) 기온, 시간대별 평균.
+      관측만 써서 미래 정보가 없다. 28일 = forecast_api PI calib 기간과 같은 길이.
+      2025-12 ~ 2026-12 관측에서 차이는 평균 +0.19℃, 시간대별 -0.1 ~ +0.6℃ (2026-12-02 측정)
 
 # ── 연료비 조회 (units.py) ───────────────────────────────────────────────────
 # collector REST 로 받고, 실패하면 data/csv/fuel_cost.csv 스냅샷으로 폴백한다.

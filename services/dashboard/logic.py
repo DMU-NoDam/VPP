@@ -197,8 +197,7 @@ def cfg_value(node: Any, unit: str) -> Any:
 _CRISIS_UNITS = {"demand_mult": "ratio", "capacity_delta_mw": "MW", "solar_mult": "ratio"}
 # 페이지 초기값 필드 → (unit, 형). compute_ws 같은 bool 은 숫자가 아니라 그대로 둔다
 _PAGE_FIELDS: dict[str, tuple[str, type]] = {
-    "n_scenarios": ("count", int), "n_samples": ("count", int), "seed": ("-", int),
-    "sigma_scale": ("-", float), "demand_ar": ("-", float),
+    "n_scenarios": ("count", int), "demand_steps": ("count", int), "demand_step_pct": ("%", float),
     "time_limit_s": ("s", int), "mip_gap_pct": ("%", float),
 }
 
@@ -452,12 +451,12 @@ def parse_stochastic_latest(data: dict) -> dict | None:
     out.update({
         "state": data["state"],
         "computed_at": pd.Timestamp(data["computed_at"]) if data.get("computed_at") else None,
-        "seed": int(data["seed"]),
         "reserve_ratio": float(data["reserve_ratio"]),
         "reserve_mw": float(data.get("reserve_mw") or 0.0),
         # None 이면 제한 없음
         "time_limit_s": None if data.get("time_limit_s") is None else float(data["time_limit_s"]),
         "base_source": data["result"].get("base_source"),
+        "scenario_generator": data["result"].get("scenario_generator"),
         "start": pd.Timestamp(data["result"]["start"]) if data["result"].get("start") else None,
     })
     return out
@@ -1026,27 +1025,20 @@ def parse_forecast(data: dict) -> tuple[pd.DataFrame, dict]:
     return fc, metrics
 
 
-def parse_renewables(data: dict) -> pd.DataFrame:
-    """forecast_api POST /forecast 응답 → 태양광·풍력 예측 (ts, solar_mw, wind_mw).
+def parse_base_renewables(data: dict) -> pd.DataFrame:
+    """dispatch_api GET /dispatch/base (MILP 와 같은 기준 예측) → (ts, solar_mw, wind_mw).
 
-    ts 는 시간대 정보를 뗀 Timestamp 다 (MILP 계획 시각과 비교하려고). 한쪽만 있으면 다른 쪽은 0,
-    둘 다 없으면 빈 표.
+    ts 는 start 부터 1시간 간격, 시간대 정보를 뗀 Timestamp (MILP 계획 시각과 비교하려고).
+    start 가 없으면 시각을 알 수 없어 빈 표.
     """
-    fcs = data.get("forecasts", {})
-    series = {}
-    for code in ("solar", "wind"):
-        if code in fcs and fcs[code].get("points"):
-            pts = fcs[code]["points"]
-            ts = pd.to_datetime([p["datetime"] for p in pts])
-            ts = ts.tz_localize(None) if ts.tz is not None else ts
-            series[f"{code}_mw"] = pd.Series([float(p["predicted"]) for p in pts], index=ts)
-    if not series:
+    if not data.get("start"):
         return pd.DataFrame(columns=["ts", "solar_mw", "wind_mw"])
-    frame = pd.DataFrame(series).fillna(0.0)
-    for col in ("solar_mw", "wind_mw"):
-        if col not in frame:
-            frame[col] = 0.0
-    return frame.rename_axis("ts").reset_index()[["ts", "solar_mw", "wind_mw"]]
+    start = pd.Timestamp(data["start"])
+    start = start.tz_localize(None) if start.tzinfo else start
+    solar = [float(v) for v in data["solar_mw"]]
+    wind = [float(v) for v in data["wind_mw"]]
+    ts = pd.date_range(start, periods=len(solar), freq="h")
+    return pd.DataFrame({"ts": ts, "solar_mw": solar, "wind_mw": wind})
 
 
 # ── 목업 데이터 ──────────────────────────────────────────────────────────────

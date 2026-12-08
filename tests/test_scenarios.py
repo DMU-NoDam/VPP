@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,7 @@ def _load(name: str):
 
 scenarios = _load("scenarios")
 
-# forecast_api 응답 모양의 기준 예측 (구간 반폭 포함). 수요 반폭 ≈ 예측의 8% → σ ≈ 4.9%
+# forecast_api 응답 모양의 기준 예측 (구간 반폭 포함)
 H = 24
 FORECAST_BASE = ScenarioProfile(
     demand_mw=[60000.0 + 8000 * np.sin(np.pi * h / H) for h in range(H)],
@@ -45,152 +46,135 @@ def _no_forecast_api(monkeypatch):
 
 @pytest.fixture(scope="module")
 def result():
+    """v3 (수요 ±단계)."""
+    return scenarios.generate(ScenarioRequest(generator="v3", base=FORECAST_BASE))
+
+
+@pytest.fixture
+def uniform(monkeypatch):
+    """v4 균등 확률 (지금까지 방식: 확률표의 bins 그대로)."""
+    monkeypatch.setitem(scenarios.CFG, "v4_probability", "uniform")
+
+
+@pytest.fixture
+def v4(uniform):
     return scenarios.generate(ScenarioRequest(base=FORECAST_BASE))
 
 
-def test_default_set_shape(result) -> None:
-    assert result.horizon_h == 24
-    assert len(result.scenarios) == 10
-    assert [s.scenario_id for s in result.scenarios][:2] == ["S01", "S02"]
+# ── v3 ───────────────────────────────────────────────────────────────────────
+
+
+def test_default_set_is_ten_demand_levels(result) -> None:
+    assert result.horizon_h == 24 and result.generator == "v3" and result.generator_note is None
+    assert [s.scenario_id for s in result.scenarios] == [
+        "D-10", "D-08", "D-06", "D-04", "D-02", "D+02", "D+04", "D+06", "D+08", "D+10"]
     for sc in result.scenarios:
         assert len(sc.demand_mw) == len(sc.solar_mw) == len(sc.wind_mw) == 24
     assert result.base.demand_margin_mw == FORECAST_BASE.demand_margin_mw  # 응답에 구간도 실린다
 
 
-def test_probabilities_sum_to_one(result) -> None:
-    assert sum(s.probability for s in result.scenarios) == pytest.approx(1.0)
-    assert all(s.probability > 0 for s in result.scenarios)
+def test_equal_probabilities(result) -> None:
+    assert all(s.probability == pytest.approx(0.1) for s in result.scenarios)
 
 
-def test_sorted_by_peak_net_load(result) -> None:
+def test_only_demand_moves(result) -> None:
+    by_id = {s.scenario_id: s for s in result.scenarios}
+    d0 = np.asarray(FORECAST_BASE.demand_mw)
+    assert by_id["D+06"].demand_mw == pytest.approx(list(d0 * 1.06))
+    assert by_id["D-10"].demand_mw == pytest.approx(list(d0 * 0.90))
+    # 태양광·풍력은 예측 그대로 — 켜고 끄는 대상이 아니라 수요에서 빼는 공급이다
+    for sc in result.scenarios:
+        assert sc.solar_mw == FORECAST_BASE.solar_mw and sc.wind_mw == FORECAST_BASE.wind_mw
+        assert sc.solar_dev_pct == sc.wind_dev_pct == 0.0
+
+
+def test_labels_and_peaks(result) -> None:
+    sc = result.scenarios[-1]
+    assert sc.label == "수요 +10%" and sc.demand_dev_pct == pytest.approx(10.0)
+    net = np.asarray(sc.demand_mw) - np.asarray(sc.solar_mw) - np.asarray(sc.wind_mw)
+    assert sc.peak_net_load_mw == pytest.approx(net.max())
     peaks = [s.peak_net_load_mw for s in result.scenarios]
-    assert peaks == sorted(peaks, reverse=True)
+    assert peaks == sorted(peaks)  # 수요가 낮은 쪽부터
 
 
-def test_same_seed_same_result() -> None:
-    a = scenarios.generate(ScenarioRequest(seed=7))
-    b = scenarios.generate(ScenarioRequest(seed=7))
-    c = scenarios.generate(ScenarioRequest(seed=8))
-    assert a == b
-    assert a != c
+def test_same_input_same_result(uniform) -> None:
+    for gen in ("v3", "v4"):
+        req = ScenarioRequest(generator=gen, base=FORECAST_BASE)
+        assert scenarios.generate(req) == scenarios.generate(req)
 
 
-# forward selection 은 꼬리를 일부러 남기지 않아 꼬리 보존 검사는 실패할 수 있다 (config 주석)
-TAIL_CHECKS = {"상방 꼬리 보존", "하방 꼬리 보존"}
+def test_design_checks_pass(result) -> None:
+    assert [c.name for c in result.checks if not c.ok] == []
+    assert len(result.checks) == 4
 
 
-@pytest.mark.parametrize("seed", range(20))
-@pytest.mark.parametrize("base", [FORECAST_BASE, None], ids=["forecast", "config"])
-def test_design_checks_pass(seed: int, base) -> None:
-    res = scenarios.generate(ScenarioRequest(seed=seed, base=base))
-    failed = [c.name for c in res.checks if not c.ok and c.name not in TAIL_CHECKS]
-    assert failed == []
+def test_custom_steps() -> None:
+    req = ScenarioRequest(generator="v3", demand_steps=2, demand_step_pct=2.5, base=FORECAST_BASE)
+    assert scenarios.levels(req) == [-5.0, -2.5, 2.5, 5.0]
+    res = scenarios.generate(req)
+    assert [s.scenario_id for s in res.scenarios] == ["D-05", "D-2.5", "D+2.5", "D+05"]
+    assert sum(s.probability for s in res.scenarios) == pytest.approx(1.0)
+    # 4개면 "시나리오 수 ≥ 10" 만 실패한다
+    assert [c.name for c in res.checks if not c.ok] == ["시나리오 수 ≥ 10"]
 
 
-def test_coverage_check_only_with_margins() -> None:
-    names = [c.name for c in scenarios.generate(ScenarioRequest()).checks]
-    assert not any("적중률" in n for n in names)  # 폴백 기준 예측에는 구간이 없다
-    names = [c.name for c in scenarios.generate(ScenarioRequest(base=FORECAST_BASE)).checks]
-    assert any("적중률" in n for n in names)
-
-
-def test_bands_are_ordered(result) -> None:
-    for band in (result.net_load_band, result.demand_band):
-        assert all(lo <= mid <= hi for lo, mid, hi in zip(band.p5, band.p50, band.p95))
-
-
-# ── σ ────────────────────────────────────────────────────────────────────────
-
-
-def test_sigma_from_margin_and_fallback() -> None:
-    sig = scenarios.sigmas(ScenarioRequest(), FORECAST_BASE)
-    assert sig["demand"] == pytest.approx(np.full(H, 4800.0 / 1.6449), rel=1e-3)
-    assert scenarios.Z_PI == pytest.approx(1.6449, abs=1e-4)
-    doubled = scenarios.sigmas(ScenarioRequest(sigma_scale=2.0), FORECAST_BASE)
-    assert doubled["wind"] == pytest.approx(2 * sig["wind"])
-
-    base = scenarios.DEFAULT_BASE
-    fb = scenarios.sigmas(ScenarioRequest(), base)
-    pct = scenarios.CFG["fallback_sigma"]["demand"] / 100
-    assert fb["demand"] == pytest.approx(np.asarray(base.demand_mw) * pct)
-
-
-def test_sample_hits_forecast_interval() -> None:
-    """표본의 시간별 90% 범위가 forecast_api 구간과 같다 (σ = 반폭 / z 의 의미)."""
-    req = ScenarioRequest(n_samples=2000)
-    s = scenarios.sample(req, FORECAST_BASE, np.random.default_rng(0))
-    err = s["raw_demand"] - np.asarray(FORECAST_BASE.demand_mw)
-    assert (np.abs(err) <= 4800.0).mean() == pytest.approx(0.90, abs=0.015)
-    assert scenarios.expected_coverage(1.0) == pytest.approx(90.0)
-    assert scenarios.expected_coverage(2.0) < 60
-
-
-def test_ar1_is_unit_variance_with_target_correlation() -> None:
-    u = scenarios.ar1(np.random.default_rng(0), 20000, 24, 0.9)
-    assert u.std(axis=0).mean() == pytest.approx(1.0, rel=0.03)
-    assert np.corrcoef(u[:, 10], u[:, 11])[0, 1] == pytest.approx(0.9, abs=0.02)
-
-
-def test_sample_respects_physical_limits() -> None:
-    req = ScenarioRequest(sigma_scale=3.0, wind_capacity_mw=200)
-    s = scenarios.sample(req, FORECAST_BASE, np.random.default_rng(0))
-    req = scenarios.with_defaults(req)
-    assert (s["demand"] >= 0).all()
-    assert (s["solar"] >= 0).all() and (s["solar"] <= req.solar_capacity_mw).all()
-    assert (s["wind"] >= 0).all() and (s["wind"] <= 200).all()
+def test_physical_range_check_fails_on_negative_demand() -> None:
+    """폭이 100% 를 넘으면 수요를 0 에서 자르고 물리 범위·편향 검사에 드러난다."""
+    res = scenarios.generate(ScenarioRequest(generator="v3", demand_steps=6, demand_step_pct=20.0))
+    assert min(min(s.demand_mw) for s in res.scenarios) == 0.0
+    failed = {c.name for c in res.checks if not c.ok}
+    assert "물리 범위" in failed and any(n.startswith("기대 수요 편향") for n in failed)
 
 
 def test_custom_base_profile_without_margins() -> None:
     base = ScenarioProfile(demand_mw=[100.0] * 12, solar_mw=[0.0] * 6 + [10.0] * 6,
                            wind_mw=[5.0] * 12)
-    res = scenarios.generate(ScenarioRequest(base=base, n_samples=100))
+    res = scenarios.generate(ScenarioRequest(base=base))
     assert res.horizon_h == 12
-    for sc in res.scenarios:
-        assert sc.solar_mw[:6] == [0.0] * 6  # 예측 0 이면 fallback σ 도 0
+    # 구간(m_t)이 없으니 기본값 v4 를 요청해도 v3 로 폴백하고 이유를 적는다
+    assert res.generator == "v3" and "m_t" in res.generator_note
+    assert res.scenarios[0].demand_mw == pytest.approx([90.0] * 12)
 
 
-# ── 축약 (forward selection) ─────────────────────────────────────────────────
+# ── v4 ───────────────────────────────────────────────────────────────────────
 
 
-def test_forward_selection_probabilities_and_size() -> None:
-    rng = np.random.default_rng(0)
-    x = rng.normal(0, 1, size=(200, 24))
-    picks = scenarios.forward_selection(x, 10)
-    assert len(picks) == 10 and len({i for i, _ in picks}) == 10
-    assert sum(p for _, p in picks) == pytest.approx(1.0)
-    assert scenarios.forward_selection(x[:5], 9) == [(i, pytest.approx(0.2)) for i in range(5)]
+def test_v4_is_default_and_follows_table(v4) -> None:
+    table = scenarios.CFG["v4_table"]
+    assert scenarios.CFG["generator"] == "v4"
+    assert v4.generator == "v4" and v4.generator_note is None
+    assert len(v4.scenarios) == len(table["bins"]) >= 10
+    assert [s.probability for s in v4.scenarios] == [b["probability"] for b in table["bins"]]
+    assert [s.scenario_id for s in v4.scenarios] == [f"U{b['u_s']:+.2f}" for b in table["bins"]]
+    us = [b["u_s"] for b in table["bins"]]
+    assert us == sorted(us)  # u 가 낮은 쪽부터
 
 
-def test_forward_selection_first_pick_is_medoid() -> None:
-    """첫 번째로 뽑는 표본은 다른 표본까지의 거리 합이 가장 작은 표본이다 (Heitsch & Römisch)."""
-    rng = np.random.default_rng(1)
-    x = rng.normal(size=(50, 4))
-    dist = scenarios.distance_matrix(x)
-    assert scenarios.forward_selection(x, 1)[0] == (int(dist.sum(axis=0).argmin()), 1.0)
+def test_v4_moves_demand_by_u_times_margin(v4) -> None:
+    pred = np.asarray(FORECAST_BASE.demand_mw)
+    m = np.asarray(FORECAST_BASE.demand_margin_mw)
+    for sc, b in zip(v4.scenarios, scenarios.CFG["v4_table"]["bins"]):
+        assert sc.demand_mw == pytest.approx(list(pred + b["u_s"] * m))
+        assert sc.solar_mw == FORECAST_BASE.solar_mw and sc.wind_mw == FORECAST_BASE.wind_mw
 
 
-def test_forward_selection_redistributes_to_nearest() -> None:
-    """두 덩어리면 각 덩어리에서 하나씩 뽑고, 덩어리 크기가 확률이 된다.
-
-    첫 번째는 전체 거리 합이 가장 작은 2 (합 200), 두 번째는 100·101 이 같은 값이라 앞의 것.
-    """
-    x = np.array([[0.0], [1.0], [2.0], [100.0], [101.0]])
-    picks = dict(scenarios.forward_selection(x, 2))
-    assert picks == {2: pytest.approx(0.6), 3: pytest.approx(0.4)}
+def test_v4_labels() -> None:
+    assert scenarios.u_id(1.16) == "U+1.16" and scenarios.u_id(-0.5) == "U-0.50"
+    assert scenarios.u_label(1.16) == "구간 위 끝 +1.16배"
+    assert scenarios.u_label(-0.492) == "구간 아래 끝 -0.49배"
 
 
-@pytest.mark.parametrize(
-    ("dev", "expected"),
-    [
-        ((2.0, 0.0, 0.0), "고수요"),
-        ((-2.0, -20.0, 0.0), "저수요·흐림"),
-        ((0.0, 16.0, 25.0), "맑음·강풍"),
-        ((0.0, 0.0, -25.0), "약풍"),
-        ((0.5, -5.0, 5.0), "기준 근접"),
-    ],
-)
-def test_label(dev: tuple, expected: str) -> None:
-    assert scenarios.label(*dev) == expected
+def test_v4_checks_report_bias_as_measured(v4) -> None:
+    """과거 오차가 위로 치우쳐 기대 수요가 예측보다 높다. 억지로 맞추지 않고 수치를 보고한다."""
+    table = scenarios.CFG["v4_table"]
+    e_u = sum(b["probability"] * b["u_s"] for b in table["bins"])
+    pred = np.asarray(FORECAST_BASE.demand_mw)
+    m = np.asarray(FORECAST_BASE.demand_margin_mw)
+    bias = e_u * m.sum() / pred.sum() * 100
+    check = next(c for c in v4.checks if c.name.startswith("기대 수요 편향"))
+    assert check.detail.endswith(f"{bias:+.2f}%")
+    assert check.ok == (abs(bias) <= scenarios.CFG["check_demand_bias"])
+    assert sum(s.probability for s in v4.scenarios) == pytest.approx(1.0)
 
 
 def test_endpoint() -> None:
@@ -198,21 +182,161 @@ def test_endpoint() -> None:
 
     app = _load("main").app
     client = TestClient(app)
-    res = client.post("/api/v1/scenarios", json={"seed": 3, "n_scenarios": 12})
+    res = client.post("/api/v1/scenarios", json={"demand_steps": 6})
     assert res.status_code == 200
     body = res.json()
     assert len(body["scenarios"]) == 12
     assert body["base"]["source"] == "config"  # forecast_api 가 없으면 폴백
-    assert all(c["ok"] for c in body["checks"] if c["name"] not in TAIL_CHECKS)
+    assert body["generator"] == "v3"  # base_profile 에는 m_t 가 없어 v4 → v3
+    assert all(c["ok"] for c in body["checks"])
+    assert set(body) == {"horizon_h", "generator", "generator_note", "v4_probability", "n_eff",
+                         "base", "scenarios", "checks"}
 
-    assert client.post("/api/v1/scenarios", json={"n_samples": 10}).status_code == 422
-    assert client.post("/api/v1/scenarios", json={"demand_ar": 1.0}).status_code == 422
+    res = client.post("/api/v1/scenarios", json={"base": FORECAST_BASE.model_dump(mode="json")})
+    assert res.json()["generator"] == "v4"
+    assert client.post("/api/v1/scenarios", json={"generator": "v5"}).status_code == 422
+
+    assert client.post("/api/v1/scenarios", json={"demand_steps": 0}).status_code == 422
+    assert client.post("/api/v1/scenarios", json={"demand_step_pct": 0}).status_code == 422
 
 
 def test_empty_request_uses_config_defaults() -> None:
     """비운 필드는 config/stochastic.yaml 의 scenario_generator 값으로 채운다."""
-    req = scenarios.with_defaults(ScenarioRequest(seed=0))
-    assert req.seed == 0  # 준 값은 그대로 (0 도)
+    req = scenarios.with_defaults(ScenarioRequest(demand_steps=3))
+    assert req.demand_steps == 3  # 준 값은 그대로
+    assert req.demand_step_pct == scenarios.CFG["demand_step_pct"]
+    full = scenarios.with_defaults(ScenarioRequest())
     for field in scenarios.REQUEST_FIELDS:
-        if field != "seed":
-            assert getattr(req, field) == scenarios.CFG[field]
+        assert getattr(full, field) == scenarios.CFG[field]
+
+
+# ── v4 가중치 확률 (계획일과 비슷한 날일수록 크게) ──────────────────────────────
+
+KST = timezone(timedelta(hours=9))
+EDGES = [-0.5, 0.0, 0.5]  # 4칸
+
+
+def _day(day: str, u: float, temp: float = 10.0, peak: float = 70000.0) -> dict:
+    return {"day": day, "u_day": u, "temperature_c": temp, "predicted_peak_mw": peak}
+
+
+def _table(days: list[dict]) -> dict:
+    return {"bin_edges": EDGES, "days": days, "weather_input": "forecast", "bins": []}
+
+
+@pytest.fixture
+def weighted(monkeypatch):
+    """가중치 방식 + 작은 표. 각 테스트가 _table 로 days 를 바꾼다."""
+    def use(days, s_day=30.0, s_temp=None, s_peak=None):
+        monkeypatch.setitem(scenarios.CFG, "v4_probability", "weighted")
+        monkeypatch.setitem(scenarios.CFG, "v4_table", _table(days))
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_day", s_day)
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_temp", s_temp)
+        monkeypatch.setitem(scenarios.CFG, "v4_weight_s_peak", s_peak)
+    return use
+
+
+def _base(day: date, temp: float | None = None) -> ScenarioProfile:
+    start = datetime(day.year, day.month, day.day, tzinfo=KST)
+    return FORECAST_BASE.model_copy(update={
+        "start": start, "temperature_c": None if temp is None else [temp] * H})
+
+
+def test_day_distance_ignores_year_and_wraps() -> None:
+    assert scenarios.day_distance(date(2026, 12, 31), date(2026, 1, 1)) == 1
+    assert scenarios.day_distance(date(2025, 12, 4), date(2026, 12, 4)) == 0
+    assert scenarios.day_distance(date(2026, 1, 1), date(2026, 7, 2)) == 182
+
+
+def test_weights_multiply_three_gaussians() -> None:
+    days = [_day("2026-01-01", 0.0, temp=7.0, peak=72000.0)]
+    w = scenarios.v4_weights(days, date(2026, 1, 31), temp=4.0, peak=70000.0,
+                             s_day=30.0, s_temp=3.0, s_peak=4000.0)
+    assert w[0] == pytest.approx(np.exp(-1.0) * np.exp(-1.0) * np.exp(-0.25))
+    # 끈 항 (None) 은 곱하지 않는다
+    assert scenarios.v4_weights(days, date(2026, 1, 1), temp=None, peak=0.0,
+                                s_day=30.0, s_temp=None, s_peak=None)[0] == 1.0
+
+
+def test_weighted_probability_is_weight_share_and_u_is_weighted_mean(weighted) -> None:
+    # 계획일 1/1: 같은 날짜(무게 1) 두 날과 30일 떨어진 날(무게 e^-1) 하나
+    days = [_day("2026-01-01", -0.8), _day("2025-01-01", 0.2), _day("2026-01-31", 0.3),
+            _day("2025-12-31", 0.9), _day("2026-01-02", -0.2)]
+    weighted(days)
+    w = np.array([1.0, 1.0, np.exp(-1.0), np.exp(-(1 / 30) ** 2), np.exp(-(1 / 30) ** 2)])
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2027, 1, 1))))
+    assert gen.generator == "v4" and gen.v4_probability == "weighted"
+    probs = [s.probability for s in gen.scenarios]
+    assert probs == pytest.approx([w[0], w[4], w[1] + w[2], w[3]] / w.sum())
+    u_mid = (0.2 * w[1] + 0.3 * w[2]) / (w[1] + w[2])
+    assert gen.scenarios[2].scenario_id == scenarios.u_id(u_mid)
+    assert gen.n_eff == pytest.approx(w.sum() ** 2 / (w ** 2).sum())
+
+
+def test_low_n_eff_warns(weighted) -> None:
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2, 0.9)])
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+    assert gen.n_eff == pytest.approx(4.0)
+    assert "n_eff" in gen.generator_note
+    check = next(c for c in gen.checks if c.name.startswith("유효 표본 수"))
+    assert not check.ok and check.detail.startswith("4.0")
+
+
+def test_bin_without_weight_stops(weighted) -> None:
+    """칸에 날이 없으면 (무게 합 0) 시나리오가 10개보다 적어지므로 멈춘다."""
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2)])  # 위 칸 [0.5, ∞) 이 빈다
+    with pytest.raises(ValueError, match="빈 칸"):
+        scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+
+
+def test_temperature_term_needs_plan_day_temperature(weighted) -> None:
+    days = [_day("2026-01-01", u, temp=t) for u, t in ((-0.8, 0.0), (-0.2, 5.0), (0.2, 10.0),
+                                                         (0.9, 15.0))]
+    weighted(days, s_temp=3.0)
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1), temp=0.0)))
+    assert gen.scenarios[0].probability > 0.9  # 기온 0℃ 인 날만 크게 센다
+    # 계획일 기온이 없으면 (관측 기상 폴백) 기온 항을 빼고 알린다
+    gen = scenarios.generate(ScenarioRequest(base=_base(date(2026, 1, 1))))
+    assert [s.probability for s in gen.scenarios] == pytest.approx([0.25] * 4)
+    assert "기온" in gen.generator_note
+
+
+def test_peak_term_uses_predicted_peak(weighted) -> None:
+    days = [_day("2026-01-01", u, peak=p) for u, p in ((-0.8, 60000.0), (-0.2, 70000.0),
+                                                         (0.2, 80000.0), (0.9, 90000.0))]
+    weighted(days, s_peak=4000.0)
+    base = _base(date(2026, 1, 1)).model_copy(update={"demand_mw": [90000.0] * H})
+    gen = scenarios.generate(ScenarioRequest(base=base))
+    assert gen.scenarios[-1].probability > 0.9
+
+
+def test_weighted_without_plan_day_falls_back_to_uniform(weighted) -> None:
+    """계획일을 모르면 (start 없음) 시기 거리를 잴 수 없어 균등 확률로 하고 알린다."""
+    days = [_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2, 0.9)]
+    weighted(days)
+    table = scenarios.CFG["v4_table"]
+    table["bins"] = scenarios.uniform_bins(days, EDGES)
+    gen = scenarios.generate(ScenarioRequest(base=FORECAST_BASE))
+    assert gen.v4_probability == "uniform" and "계획일" in gen.generator_note
+    assert [s.probability for s in gen.scenarios] == pytest.approx([0.25] * 4)
+
+
+def test_endpoint_empty_bin_is_422(weighted) -> None:
+    """빈 칸으로 멈추면 API 는 422 와 이유를 돌려준다 (서버 오류 500 이 아니라)."""
+    from fastapi.testclient import TestClient
+
+    weighted([_day("2026-01-01", u) for u in (-0.8, -0.2, 0.2)])
+    client = TestClient(_load("main").app)
+    body = {"base": _base(date(2026, 1, 1)).model_dump(mode="json")}
+    res = client.post("/api/v1/scenarios", json=body)
+    assert res.status_code == 422 and "빈 칸" in res.json()["detail"]
+    res = client.post("/api/v1/dispatch/stochastic", json=body)
+    assert res.status_code == 422 and "빈 칸" in res.json()["detail"]
+
+
+def test_repo_config_uses_weighted_time_only() -> None:
+    cfg = scenarios.load_generator_config()
+    assert cfg["v4_probability"] == "weighted"
+    assert cfg["v4_weight_s_day"] == 30.0
+    assert cfg["v4_weight_s_temp"] is None and cfg["v4_weight_s_peak"] is None
+    assert cfg["check_min_n_eff"] == 30

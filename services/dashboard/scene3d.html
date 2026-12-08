@@ -93,7 +93,8 @@
   .seg button.on { color: #10221e; background: var(--accent); border-color: var(--accent); }
   .rng { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--sub); white-space: nowrap; }
   .rng input { width: 140px; accent-color: var(--accent); }
-  .rng b { color: var(--text); min-width: 42px; }
+  /* 값 칸은 고정 폭: "+0.31배 · 21.6%" 와 "예측" 사이에서 폭이 바뀌면 가운데 정렬된 조작부가 밀린다 */
+  .rng b { color: var(--text); width: 112px; font-variant-numeric: tabular-nums; }
   /* 오른쪽: 지표 */
   #right { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
   #right .panel { padding-bottom: 10px; }
@@ -212,14 +213,18 @@ const state = { key: VM.baseline, block: VM.blocks[0], scn: VM.expected };
 const combo = () => VM.combos.find(c => c.key === state.key);
 
 // ── 패널 ─────────────────────────────────────────────────────────────────────
-$("meta").textContent = `계획일 ${VM.plan_day} · forecast_api Day-ahead · 수요 시나리오 10개 (±2~10%)`;
+const GEN_TEXT = { v4: "시나리오 v4: 예측구간 x 과거 오차 분포", v3: "시나리오 v3: 수요 ±단계, 균등 확률" };
+const WEATHER_TEXT = { forecast: "전날 기상 예보", observed: "관측 기상" };
+$("meta").textContent = `계획일 ${VM.plan_day} · forecast_api Day-ahead` +
+  (VM.weather_input ? ` (${WEATHER_TEXT[VM.weather_input] || VM.weather_input})` : "") +
+  ` · 수요 시나리오 ${VM.scenarios.length - 1}개 · ${GEN_TEXT[VM.generator] || VM.generator}`;
 $("ncombo").textContent = VM.combos.length;
 $("vssTarget").textContent = `기준 ${TARGET}% 이상`;
 $("tick").setAttribute("transform", `rotate(${TARGET / GAUGE_MAX * 360} 56 56)`);
 
-// 전체 켬 대비 VSS 가 가장 오른 / 가장 내린 조합 (공급 충분한 조합끼리만)
-const RANKED = VM.combos.filter(c => c.status === "정상" && c.key !== VM.baseline && c.delta != null)
-  .sort((a, b) => b.delta - a.delta);
+// VSS 가 가장 높은 / 가장 낮은 조합 (공급이 정상인 조합끼리, 전체 켬도 후보)
+const RANKED = VM.combos.filter(c => c.status === "정상" && c.vss != null)
+  .sort((a, b) => b.vss - a.vss);
 const BEST = RANKED[0], WORST = RANKED.length > 1 ? RANKED[RANKED.length - 1] : null;
 const badge = (c) => c === BEST ? `<span class="badge" style="--c:#22c55e">최고</span>`
   : c === WORST ? `<span class="badge" style="--c:#f59e0b">최저</span>` : "";
@@ -230,14 +235,14 @@ function renderSummary() {
     const dots = SHOW.filter(g => VM.groups.includes(g)).map(g =>
       `<span class="dot ${c.groups.includes(g) ? "on" : ""}" style="--c:${VM.colors[g]}" title="${g}"></span>`).join("");
     return `<div class="card" data-key="${c.key}" style="--c:${color}"><div class="tag">${tag}</div>
-      <div class="row"><div class="num">${fmt(c.vss, 1)}%<small>${signed(c.delta, 1, "%p")}</small></div>
+      <div class="row"><div class="num">${fmt(c.vss, 2)}%<small>${c.key === VM.baseline ? "기준" : signed(c.delta, 1, "%p")}</small></div>
       <div class="dots">${dots}</div></div><div class="nm">${c.key}</div></div>`;
   };
   const base = VM.combos.find(c => c.key === VM.baseline);
   $("summary").innerHTML = `<div class="ph">결과 요약 <em>★</em></div>
-    <div class="sub">전체 켬 VSS ${base && base.vss != null ? fmt(base.vss, 1) + "%" : "-"} 대비 · 공급 충분 조합끼리</div>
-    ${card(BEST, BEST.delta > 0 ? "▲ 가장 많이 오른 조합" : "가장 적게 내린 조합", "#22c55e")}
-    ${WORST ? card(WORST, "▼ 가장 많이 내린 조합", "#f59e0b") : ""}`;
+    <div class="sub">공급이 정상인 조합끼리 · 작은 글씨는 전체 켬(${base && base.vss != null ? fmt(base.vss, 2) + "%" : "-"}) 대비</div>
+    ${card(BEST, "▲ VSS 가장 높은 조합", "#22c55e")}
+    ${WORST ? card(WORST, "▼ VSS 가장 낮은 조합", "#f59e0b") : ""}`;
   document.querySelectorAll("#summary .card").forEach(el => el.onclick = () => { state.key = el.dataset.key; update(); });
 }
 
@@ -271,7 +276,7 @@ scnInput.value = VM.scenarios.indexOf(VM.expected);
 scnInput.oninput = () => { state.scn = VM.scenarios[+scnInput.value]; update(); };
 
 function shedNow(c) {
-  // 시나리오를 고르면 그날의 부하차단, 평균이면 설비가 모자란 조합만 정전으로 본다
+  // 시나리오를 고르면 그날의 부하차단, 예측이면 설비가 모자란 조합만 정전으로 본다
   if (!c || c.status === "풀이 실패") return true;
   if (state.scn === VM.expected) return c.status !== "정상";
   const r = c.scen[state.scn];
@@ -282,7 +287,8 @@ function renderPanels() {
   const c = combo();
   document.querySelectorAll(".item, #summary .card").forEach(el => el.classList.toggle("sel", el.dataset.key === state.key));
   document.querySelectorAll("#blocks button").forEach(b => b.classList.toggle("on", b.dataset.b === state.block));
-  $("scnVal").textContent = state.scn;
+  const p = VM.probability[state.scn];  // v4 는 시나리오마다 확률이 다르다
+  $("scnVal").textContent = p == null ? state.scn : `${state.scn} · ${fmt(p * 100, 1)}%`;
   const ok = c.status === "정상";
   $("banner").innerHTML = `${c.key}<small>${ok ? "공급 충분" : c.status} · 설비 ${gw(c.capacity_mw)} · ${state.block} · 수요 ${state.scn}</small>`;
 

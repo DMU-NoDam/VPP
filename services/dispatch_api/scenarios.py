@@ -1,19 +1,21 @@
 """불확실성 시나리오 생성기 (docs/formulation.md 7절).
 
-forecast_api 의 예측과 90% 예측구간에서 출발한다.
+forecast_api 의 Day-ahead 예측에서 출발해 수요만 흔든다. 태양광·풍력은 예측 그대로다 — 켜고 끄는
+대상이 아니라 수요에서 빼는 공급이다. 재생 예측이 빗나가는 경우는 다루지 않는다. 무작위는 없다.
 
-1. σ (시간별 표준편차, MW)
-       σ_t = (구간 반폭 m_t / z) x sigma_scale,   z = 정규분포 양측 pi_confidence 분위 (90% → 1.645)
-   forecast_api 의 구간은 conformal 이다 (반폭 = 검증 구간 |오차| 의 90% 분위). 오차가 평균 0
-   정규분포면 반폭 = z·σ 라서 이렇게 되돌린다. 기준 예측에 구간이 없으면 (config 의 base_profile)
-   fallback_sigma(%) x 예측값.
-2. 표본: 변수마다 단위분산 정상 AR(1) 경로 u_t 를 만들고 오차 e_t = σ_t·u_t 를 더한다. 시간별 σ 가
-   그대로 유지되므로 표본의 시간별 90% 범위가 forecast_api 구간과 같다. 세 변수의 오차는 서로
-   독립이다 (가정). 수요는 0 이상, 태양광·풍력은 0 ~ 설비용량으로 자른다.
-3. 축약: fast forward selection (Heitsch & Römisch 2003). 순부하 24h 경로 사이의 유클리드 거리로
-   표본 n_samples 개 중 n_scenarios 개를 고르고, 안 뽑힌 표본의 확률은 가장 가까운 뽑힌 표본에
-   더한다.
-4. 라벨·검증: 7.6·7.7.
+v4 (기본)  수요_t = 예측_t + u_s x m_t   (m_t = forecast_api 90% 예측구간 반폭)
+           u_s 와 확률은 과거 계획일 오차 u_day = mean_t (실제 - 예측) / m_t 를 칸으로 나눈 표
+           (config/{v4_table}, scripts/build_scenario_v4.py 가 만든다). 칸마다 시나리오 1개.
+           확률 (v4_probability):
+             weighted (기본)  계획일 D 와 비슷한 날일수록 크게 센다. 날 i 의 무게
+                             w_i = exp(-(Δ시기/s_day)²) x exp(-(Δ기온/s_temp)²)
+                                   x exp(-(Δ피크/s_peak)²)
+                             (s 가 null 이면 그 항을 뺀다). 칸 확률 = 칸 무게 합 / 전체 무게 합,
+                             u_s = 칸 안 u_day 의 무게 가중 평균. 유효 표본 수 n_eff = (Σw)²/Σw².
+             uniform          모든 날 같은 무게 (표의 bins 그대로, 이전 방식).
+           기준 예측에 m_t 가 없으면 (base_profile 폴백) v3 로 폴백한다.
+v3         수요_t = 예측_t x (1 + p / 100),  p = ±demand_step_pct x k,  k = 1..demand_steps
+           시나리오 2 x demand_steps 개, 확률 균등 (이전 방식).
 
 모든 숫자 파라미터는 config/stochastic.yaml 의 scenario_generator 블록에서 읽는다
 (모듈을 불러올 때 한 번).
@@ -21,36 +23,39 @@ forecast_api 의 예측과 90% 예측구간에서 출발한다.
 
 from __future__ import annotations
 
-import math
+import json
+import logging
+from datetime import date
 from pathlib import Path
-from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 
 from shared.schemas import (
-    Band,
     ScenarioCheck,
     ScenarioDetail,
     ScenarioProfile,
     ScenarioRequest,
     ScenarioSetResponse,
 )
-from units import cfg_value, read_stochastic_yaml
+from units import cfg_value, find_file, read_stochastic_yaml
+
+logger = logging.getLogger(__name__)
 
 # ScenarioRequest 필드 → (config 키, unit, 형). 요청에서 비운(None) 필드를 이 값으로 채운다
 REQUEST_FIELDS = {
-    "n_scenarios": ("n_scenarios", "count", int),
-    "n_samples": ("n_samples", "count", int),
-    "seed": ("seed", "-", int),
-    "sigma_scale": ("sigma_scale", "-", float),
-    "demand_ar": ("demand_ar", "-", float),
-    "solar_ar": ("solar_ar", "-", float),
-    "wind_ar": ("wind_ar", "-", float),
-    "solar_capacity_mw": ("solar_capacity", "MW", float),
-    "wind_capacity_mw": ("wind_capacity", "MW", float),
+    "generator": ("generator", "-", str),
+    "demand_steps": ("demand_steps", "count", int),
+    "demand_step_pct": ("demand_step_pct", "%", float),
 }
-TARGETS = ("demand", "solar", "wind")
+GENERATORS = ("v3", "v4")
+V4_PROBABILITIES = ("weighted", "uniform")
+
+
+def load_v4_table(name: str) -> dict[str, Any]:
+    """stochastic.yaml 과 같은 폴더의 v4 확률표 (build_scenario_v4.py 결과)."""
+    path = find_file("STOCHASTIC_YAML", "config", "stochastic.yaml").parent / name
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def load_generator_config(path: Path | None = None) -> dict[str, Any]:
@@ -60,18 +65,25 @@ def load_generator_config(path: Path | None = None) -> dict[str, Any]:
         field: cast(cfg_value(raw[key], unit))
         for field, (key, unit, cast) in REQUEST_FIELDS.items()
     }
+    if cfg["generator"] not in GENERATORS:
+        raise ValueError(f"scenario_generator.generator 는 {GENERATORS} 중 하나다: "
+                         f"{cfg['generator']}")
     for key, unit, cast in [
-        ("pi_confidence", "ratio", float),
-        ("label_demand", "%", float), ("label_solar", "%", float), ("label_wind", "%", float),
+        ("solar_capacity", "MW", float), ("wind_capacity", "MW", float),
         ("check_min_scenarios", "count", int), ("check_prob_sum_tol", "-", float),
-        ("check_demand_bias", "%", float), ("check_pi_coverage_tol", "%p", float),
-        ("check_net_energy_keep", "%", float),
-        ("check_tail_upper", "percentile", float), ("check_tail_lower", "percentile", float),
+        ("check_demand_bias", "%", float), ("check_min_n_eff", "count", int),
+        ("v4_probability", "-", str),
     ]:
         cfg[key] = cast(cfg_value(raw[key], unit))
-    fallback = cfg_value(raw["fallback_sigma"], "%")
-    cfg["fallback_sigma"] = {t: float(fallback[t]) for t in TARGETS}
-    cfg["band_percentiles"] = list(cfg_value(raw["band_percentiles"], "percentile"))
+    if cfg["v4_probability"] not in V4_PROBABILITIES:
+        raise ValueError(f"scenario_generator.v4_probability 는 {V4_PROBABILITIES} 중 하나다: "
+                         f"{cfg['v4_probability']}")
+    # 무게 폭. null 이면 그 항을 끈다
+    for key, unit in [("v4_weight_s_day", "day"), ("v4_weight_s_temp", "℃"),
+                      ("v4_weight_s_peak", "MW")]:
+        value = cfg_value(raw[key], unit)
+        cfg[key] = None if value is None else float(value)
+    cfg["v4_table"] = load_v4_table(cfg_value(raw["v4_table"], "-"))
     cfg["base_profile"] = ScenarioProfile(**cfg_value(raw["base_profile"], "MW"), source="config")
     return cfg
 
@@ -83,9 +95,6 @@ CFG = load_generator_config()
 # forecast_api 예측은 forecast_client.resolve_base 가 받아 요청의 base 로 넣는다.
 DEFAULT_BASE: ScenarioProfile = CFG["base_profile"]
 
-# 구간 반폭 → σ 환산 계수. 90% 양측이면 1.645
-Z_PI = NormalDist().inv_cdf(0.5 + CFG["pi_confidence"] / 2)
-
 
 def with_defaults(req: ScenarioRequest) -> ScenarioRequest:
     """요청에서 비운(None) 필드를 config 기본값으로 채운다."""
@@ -93,195 +102,170 @@ def with_defaults(req: ScenarioRequest) -> ScenarioRequest:
     return req.model_copy(update=missing) if missing else req
 
 
-# ── 표본 ─────────────────────────────────────────────────────────────────────
+def default_count() -> int:
+    """config 기본값으로 만들 때의 시나리오 수 (v4 는 칸 수, v3 는 2 x demand_steps)."""
+    if CFG["generator"] == "v4":
+        return len(CFG["v4_table"]["bins"])
+    return len(levels(ScenarioRequest()))
 
 
-def _arrays(base: ScenarioProfile, field: str) -> dict[str, np.ndarray | None]:
-    """target → base 의 {target}{field} 배열 (없으면 None)."""
-    out = {}
-    for t in TARGETS:
-        values = getattr(base, f"{t}{field}")
-        out[t] = None if values is None else np.asarray(values, dtype=float)
-    return out
+# ── v3: 수요 ±단계 ────────────────────────────────────────────────────────────
 
 
-def sigmas(req: ScenarioRequest, base: ScenarioProfile) -> dict[str, np.ndarray]:
-    """target → 시간별 σ (MW). 구간 반폭이 있으면 반폭 / z, 없으면 fallback_sigma(%) x 예측값."""
+def levels(req: ScenarioRequest) -> list[float]:
+    """v3 수요 변화율 (%) 목록, 낮은 쪽부터. 기본 [-10, -8, ..., -2, +2, ..., +10]."""
     req = with_defaults(req)
-    pred, margin = _arrays(base, "_mw"), _arrays(base, "_margin_mw")
-    out = {}
-    for t in TARGETS:
-        if margin[t] is not None:
-            sig = np.maximum(margin[t], 0.0) / Z_PI
-        else:
-            sig = np.abs(pred[t]) * CFG["fallback_sigma"][t] / 100
-        out[t] = sig * req.sigma_scale
-    return out
+    up = [round(k * req.demand_step_pct, 6) for k in range(1, req.demand_steps + 1)]
+    return [-p for p in reversed(up)] + up
 
 
-def ar1(rng: np.random.Generator, n: int, horizon: int, phi: float) -> np.ndarray:
-    """단위분산 정상 AR(1) 경로 n 개: u_0 ~ N(0,1), u_t = φ·u_{t-1} + √(1-φ²)·ε_t."""
-    eps = rng.standard_normal((n, horizon))
-    u = np.empty_like(eps)
-    u[:, 0] = eps[:, 0]
-    k = math.sqrt(max(1 - phi**2, 0.0))
-    for t in range(1, horizon):
-        u[:, t] = phi * u[:, t - 1] + k * eps[:, t]
-    return u
+def scenario_id(pct: float) -> str:
+    """v3 수요 변화율 → id. +4 → "D+04", -10 → "D-10", 2.5 → "D+2.5"."""
+    return f"D{pct:+03g}"
 
 
-def sample(req: ScenarioRequest, base: ScenarioProfile, rng: np.random.Generator) -> dict:
-    """오차를 입힌 표본. 키별로 (n_samples, horizon) 배열. raw_demand 는 자르기 전 수요."""
-    req = with_defaults(req)
-    pred, sig = _arrays(base, "_mw"), sigmas(req, base)
-    n, h = req.n_samples, len(pred["demand"])
-    phi = {"demand": req.demand_ar, "solar": req.solar_ar, "wind": req.wind_ar}
-    raw = {t: pred[t] + sig[t] * ar1(rng, n, h, phi[t]) for t in TARGETS}
-
-    demand = np.maximum(raw["demand"], 0.0)
-    solar = np.clip(raw["solar"], 0.0, req.solar_capacity_mw)
-    wind = np.clip(raw["wind"], 0.0, req.wind_capacity_mw)
-    return {"demand": demand, "solar": solar, "wind": wind, "net": demand - solar - wind,
-            "raw_demand": raw["demand"]}
+def _v3(req: ScenarioRequest, demand: np.ndarray) -> list[tuple[str, str, float, np.ndarray]]:
+    """(id, 라벨, 확률, 자르기 전 수요) 목록."""
+    pcts = levels(req)
+    return [(scenario_id(p), f"수요 {p:+g}%", 1 / len(pcts), demand * (1 + p / 100))
+            for p in pcts]
 
 
-# ── 축약 ─────────────────────────────────────────────────────────────────────
+# ── v4: 예측구간 x 과거 오차 분포 ─────────────────────────────────────────────
 
 
-def distance_matrix(x: np.ndarray) -> np.ndarray:
-    """행 사이의 유클리드 거리 (n x n). |a-b|² = |a|² + |b|² - 2a·b."""
-    sq = (x**2).sum(axis=1)
-    return np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2 * x @ x.T, 0.0))
+def u_id(u: float) -> str:
+    """v4 u_s → id. +1.16 → "U+1.16", -0.5 → "U-0.50"."""
+    return f"U{u:+.2f}"
 
 
-def forward_selection(x: np.ndarray, k: int) -> list[tuple[int, float]]:
-    """fast forward selection (Heitsch & Römisch 2003). (뽑은 표본 인덱스, 확률) k 개.
+def u_label(u: float) -> str:
+    """v4 u_s → 라벨. +1.16 → "구간 위 끝 +1.16배", -0.49 → "구간 아래 끝 -0.49배"."""
+    return f"구간 {'위' if u >= 0 else '아래'} 끝 {u:+.2f}배"
 
-    표본 확률은 모두 1/n. 매 단계, 아직 안 뽑힌 표본들이 "가장 가까운 뽑힌 표본"까지 가는 확률
-    가중 거리 합(Kantorovich 거리)을 가장 많이 줄이는 표본을 하나 더 뽑는다. 끝나면 안 뽑힌
-    표본의 확률을 가장 가까운 뽑힌 표본에 더한다 (최적 재분배).
+
+def day_distance(a: date, b: date) -> int:
+    """연도를 뺀 달·일 거리 (일, 원형 — 12/31 다음이 1/1). 2/29 는 2/28 로 본다."""
+    def day_of_year(d: date) -> int:
+        day = 28 if (d.month, d.day) == (2, 29) else d.day
+        return date(2001, d.month, day).timetuple().tm_yday  # 윤년이 아닌 해 (365일)
+
+    gap = abs(day_of_year(a) - day_of_year(b))
+    return min(gap, 365 - gap)
+
+
+def v4_weights(days: list[dict], plan_day: date, temp: float | None, peak: float,
+               s_day: float | None, s_temp: float | None, s_peak: float | None) -> np.ndarray:
+    """확률표 날마다 계획일과 닮은 정도 w_i. s 가 None 인 항은 곱하지 않는다.
+
+    temp = 계획일 전날 기온 예보 일평균 (℃), peak = 계획일 전날 예측 피크 (MW).
     """
-    n = len(x)
-    p = np.full(n, 1.0 / n)
-    if k >= n:
-        return [(i, float(p[i])) for i in range(n)]
-
-    dist = distance_matrix(x)
-    nearest = np.full(n, np.inf)   # 각 표본에서 뽑힌 표본까지의 최소 거리
-    left = np.ones(n, dtype=bool)  # 아직 안 뽑힌 표본
-    picked: list[int] = []
-    for _ in range(k):
-        # 후보 u 를 더 뽑았을 때 안 뽑힌 표본들의 가중 거리 합 (u 자신은 거리 0)
-        cost = (p * left) @ np.minimum(nearest[:, None], dist)
-        cost[~left] = np.inf
-        u = int(np.argmin(cost))
-        picked.append(u)
-        left[u] = False
-        nearest = np.minimum(nearest, dist[:, u])
-
-    owner = np.asarray(picked)[dist[:, picked].argmin(axis=1)]
-    return [(u, float(p[owner == u].sum())) for u in picked]
+    w = np.ones(len(days))
+    if s_day is not None:
+        gap = np.array([day_distance(date.fromisoformat(d["day"]), plan_day) for d in days])
+        w *= np.exp(-(gap / s_day) ** 2)
+    if s_temp is not None:
+        t = np.array([d["temperature_c"] for d in days], dtype=float)
+        w *= np.exp(-((t - temp) / s_temp) ** 2)
+    if s_peak is not None:
+        p = np.array([d["predicted_peak_mw"] for d in days], dtype=float)
+        w *= np.exp(-((p - peak) / s_peak) ** 2)
+    return w
 
 
-def reduce(net: np.ndarray, k: int) -> list[tuple[int, float]]:
-    """순부하 경로로 n_samples → k 개 축약."""
-    return forward_selection(net, k)
+def n_eff(w: np.ndarray) -> float:
+    """유효 표본 수 (Σw)² / Σw². 무게가 모두 같으면 날 수와 같다."""
+    return float(w.sum() ** 2 / (w ** 2).sum())
 
 
-# ── 라벨·검증 ────────────────────────────────────────────────────────────────
+def weighted_bins(days: list[dict], inner_edges: list[float], w: np.ndarray) -> list[dict]:
+    """칸 [아래, 위) 마다 확률 (무게 합 비율) 과 u_s (무게 가중 평균). 양 끝 칸은 ±∞ 까지.
+
+    무게 합이 0 인 칸이 있으면 ValueError — 시나리오가 칸 수보다 적어진다 (원문 "최소 10개").
+    """
+    u = np.array([d["u_day"] for d in days], dtype=float)
+    index = np.searchsorted(inner_edges, u, side="right")  # 경계값은 위 칸
+    n_bins = len(inner_edges) + 1
+    mass = np.bincount(index, weights=w, minlength=n_bins)
+    bounds = [None, *inner_edges, None]
+    if (mass <= 0).any():
+        empty = [f"[{bounds[k]}, {bounds[k + 1]})" for k in np.flatnonzero(mass <= 0)]
+        raise ValueError(f"v4 확률표에 빈 칸이 있다 (무게 합 0): {', '.join(empty)} — "
+                         "시나리오가 칸 수보다 적어진다")
+    u_s = np.bincount(index, weights=w * u, minlength=n_bins) / mass
+    return [{"lower": bounds[k], "upper": bounds[k + 1],
+             "probability": float(mass[k] / mass.sum()), "u_s": float(u_s[k])}
+            for k in range(n_bins)]
 
 
-def _dev(values: np.ndarray, base: np.ndarray) -> float:
-    total = base.sum()
-    return float((values.sum() - total) / total * 100) if total else 0.0
+def uniform_bins(days: list[dict], inner_edges: list[float]) -> list[dict]:
+    """모든 날 같은 무게 (이전 방식). build_scenario_v4.py 의 bins 와 같은 확률·u_s."""
+    return weighted_bins(days, inner_edges, np.ones(len(days)))
 
 
-def label(demand_dev: float, solar_dev: float, wind_dev: float) -> str:
-    """편차로 사람이 읽을 이름을 붙인다."""
-    parts = []
-    if demand_dev >= CFG["label_demand"]:
-        parts.append("고수요")
-    elif demand_dev <= -CFG["label_demand"]:
-        parts.append("저수요")
-    if solar_dev <= -CFG["label_solar"]:
-        parts.append("흐림")
-    elif solar_dev >= CFG["label_solar"]:
-        parts.append("맑음")
-    if wind_dev >= CFG["label_wind"]:
-        parts.append("강풍")
-    elif wind_dev <= -CFG["label_wind"]:
-        parts.append("약풍")
-    return "·".join(parts) or "기준 근접"
+def v4_bins(base: ScenarioProfile) -> tuple[list[dict], str, float | None, list[str]]:
+    """(칸, 확률 방식, n_eff, 알림). config 가 weighted 여도 계획일을 모르면 uniform 으로 한다."""
+    table = CFG["v4_table"]
+    if CFG["v4_probability"] == "uniform":
+        return table["bins"], "uniform", None, []
+    if base.start is None:
+        return (table["bins"], "uniform", None,
+                ["계획일(start)이 없어 시기 무게를 잴 수 없어 균등 확률로 했다"])
+    notes = []
+    s_temp = CFG["v4_weight_s_temp"]
+    temp = None if base.temperature_c is None else float(np.mean(base.temperature_c))
+    if s_temp is not None and temp is None:
+        s_temp = None
+        notes.append("계획일 전날 기온 예보가 없어 (관측 기상 폴백) 기온 무게를 뺐다")
+    days = table["days"]
+    w = v4_weights(days, base.start.date(), temp, float(np.max(base.demand_mw)),
+                   CFG["v4_weight_s_day"], s_temp, CFG["v4_weight_s_peak"])
+    bins = weighted_bins(days, table["bin_edges"], w)
+    neff = n_eff(w)
+    logger.info("v4 가중치 확률: 계획일 %s, n_eff %.1f (%d일)", base.start.date(), neff, len(days))
+    if neff < CFG["check_min_n_eff"]:
+        notes.append(f"유효 표본 수 n_eff {neff:.1f} < {CFG['check_min_n_eff']} — 계획일과 "
+                     "비슷한 과거 날이 적어 확률이 소수의 날에 기댄다")
+        logger.warning(notes[-1])
+    return bins, "weighted", neff, notes
 
 
-def expected_coverage(sigma_scale: float) -> float:
-    """σ 를 sigma_scale 배 했을 때 표본이 원래 구간(±z·σ) 안에 들 확률 (%) = 2Φ(z/scale) - 1."""
-    return (2 * NormalDist().cdf(Z_PI / sigma_scale) - 1) * 100
+def _v4(demand: np.ndarray, margin: np.ndarray,
+        bins: list[dict]) -> list[tuple[str, str, float, np.ndarray]]:
+    """(id, 라벨, 확률, 자르기 전 수요) 목록. 칸 순서 = u 가 낮은 쪽부터."""
+    return [(u_id(b["u_s"]), u_label(b["u_s"]), b["probability"], demand + b["u_s"] * margin)
+            for b in bins]
 
 
-def checks(req: ScenarioRequest, base: ScenarioProfile, s: dict,
-           scenarios: list[ScenarioDetail]) -> list[ScenarioCheck]:
-    """생성 결과가 설계 의도대로인지 확인한다 (formulation.md 7.6)."""
-    req = with_defaults(req)
-    pred, margin = _arrays(base, "_mw"), _arrays(base, "_margin_mw")
+# ── 검증 ─────────────────────────────────────────────────────────────────────
+
+
+def checks(base: ScenarioProfile, scenarios: list[ScenarioDetail],
+           raw: np.ndarray, neff: float | None = None) -> list[ScenarioCheck]:
+    """생성 결과가 설계 의도대로인지 확인한다 (formulation.md 7.5). raw = 0 에서 자르기 전 수요.
+
+    neff 는 v4 가중치 확률일 때만 준다 (유효 표본 수 검사를 더한다).
+    """
+    pred = np.asarray(base.demand_mw, dtype=float)
     prob = np.array([sc.probability for sc in scenarios])
-    red_net = np.array([
-        np.asarray(sc.demand_mw) - np.asarray(sc.solar_mw) - np.asarray(sc.wind_mw)
-        for sc in scenarios
-    ])
-
-    bias = abs(_dev(s["demand"].mean(axis=0), pred["demand"]))
-    raw_net_energy = s["net"].sum(axis=1).mean()
-    red_net_energy = float((prob * red_net.sum(axis=1)).sum())
-    keep = abs(red_net_energy - raw_net_energy) / raw_net_energy * 100
-    upper, lower = CFG["check_tail_upper"], CFG["check_tail_lower"]
-    min_n, bias_max, keep_max = (
-        CFG["check_min_scenarios"], CFG["check_demand_bias"], CFG["check_net_energy_keep"]
-    )
-    p90_peak = float(np.percentile(s["net"].max(axis=1), upper))
-    top_peak = float(red_net.max())
-    p10_low = float(np.percentile(s["net"].min(axis=1), lower))
-    bottom_low = float(red_net.min())
-    range_ok = bool(
-        (s["demand"] >= 0).all()
-        and (s["solar"] >= 0).all() and (s["solar"] <= req.solar_capacity_mw).all()
-        and (s["wind"] >= 0).all() and (s["wind"] <= req.wind_capacity_mw).all()
-    )
-    # 표본 평균 vs 예측. 0 에서 자르면 위로 치우치고 (예측이 σ 보다 작은 시각), 태양광·풍력은
-    # σ 가 커서 표본 오차도 크다. 판정 없이 크기만 보고한다
-    energy_dev = {t: _dev(s[t].mean(axis=0), pred[t]) for t in ("solar", "wind")}
-
+    demand = np.array([sc.demand_mw for sc in scenarios])
+    expected = prob @ demand
+    bias = float((expected.sum() - pred.sum()) / pred.sum() * 100) if pred.sum() else 0.0
+    min_n, bias_max = CFG["check_min_scenarios"], CFG["check_demand_bias"]
     out = [
         ScenarioCheck(name=f"시나리오 수 ≥ {min_n}", ok=len(scenarios) >= min_n,
                       detail=f"{len(scenarios)}개"),
         ScenarioCheck(name="확률 합 = 1", ok=abs(prob.sum() - 1) < CFG["check_prob_sum_tol"],
                       detail=f"{prob.sum():.6f}"),
-        ScenarioCheck(name=f"수요 표본 편향 ≤ {bias_max:g}%", ok=bias <= bias_max,
-                      detail=f"표본 평균 vs 기준 예측 {bias:.2f}%"),
+        ScenarioCheck(name=f"기대 수요 편향 ≤ {bias_max:g}%", ok=abs(bias) <= bias_max,
+                      detail=f"확률 가중 평균 vs 기준 예측 {bias:+.2f}%"),
+        ScenarioCheck(name="물리 범위", ok=bool((raw >= 0).all()),
+                      detail=f"수요 ≥ 0. 0 에서 자른 값 {int((raw < 0).sum())}개"),
     ]
-    if margin["demand"] is not None:
-        inside = np.abs(s["raw_demand"] - pred["demand"]) <= margin["demand"]
-        hit, target = float(inside.mean() * 100), expected_coverage(req.sigma_scale)
-        tol = CFG["check_pi_coverage_tol"]
-        out.append(ScenarioCheck(
-            name=f"수요 표본의 예측구간 적중률 ≈ {target:.0f}%", ok=abs(hit - target) <= tol,
-            detail=f"표본 x 시간 중 forecast_api 90% 구간 안 {hit:.1f}% (허용 ±{tol:g}%p)",
-        ))
-    out += [
-        ScenarioCheck(name=f"축약 후 기대 순부하 보존 ≤ {keep_max:g}%", ok=keep <= keep_max,
-                      detail=f"축약 전후 일간 순부하 기대값 차이 {keep:.2f}%"),
-        ScenarioCheck(name="상방 꼬리 보존", ok=top_peak >= p90_peak,
-                      detail=f"최대 피크 {top_peak:,.0f} MW vs 표본 P{upper:g} {p90_peak:,.0f} MW"),
-        ScenarioCheck(
-            name="하방 꼬리 보존", ok=bottom_low <= p10_low,
-            detail=f"최저 순부하 {bottom_low:,.0f} MW vs 표본 P{lower:g} {p10_low:,.0f} MW",
-        ),
-        ScenarioCheck(
-            name="물리 범위", ok=range_ok,
-            detail=(f"수요 ≥ 0, 태양광·풍력 0 ~ 설비용량. 표본 평균 일간 에너지 vs 예측 "
-                    f"태양광 {energy_dev['solar']:+.1f}%, 풍력 {energy_dev['wind']:+.1f}%"),
-        ),
-    ]
+    if neff is not None:
+        min_neff = CFG["check_min_n_eff"]
+        out.append(ScenarioCheck(name=f"유효 표본 수 ≥ {min_neff}", ok=neff >= min_neff,
+                                 detail=f"{neff:.1f} (무게 (Σw)²/Σw²)"))
     return out
 
 
@@ -289,35 +273,44 @@ def checks(req: ScenarioRequest, base: ScenarioProfile, s: dict,
 
 
 def generate(req: ScenarioRequest) -> ScenarioSetResponse:
-    """표본 생성 → 축약 → 라벨·검증. 같은 seed 면 같은 결과."""
+    """기준 예측의 수요를 흔든 시나리오 집합. 같은 입력이면 같은 결과."""
     req = with_defaults(req)
     base = req.base or DEFAULT_BASE
-    rng = np.random.default_rng(req.seed)
-    s = sample(req, base, rng)
-    picks = reduce(s["net"], min(req.n_scenarios, req.n_samples))
+    demand = np.asarray(base.demand_mw, dtype=float)
+    solar = np.asarray(base.solar_mw, dtype=float)
+    wind = np.asarray(base.wind_mw, dtype=float)
 
-    d0, s0, w0 = (np.asarray(x, dtype=float) for x in (base.demand_mw, base.solar_mw, base.wind_mw))
-    raw = []
-    for idx, prob in picks:
-        dd, sd, wd = _dev(s["demand"][idx], d0), _dev(s["solar"][idx], s0), _dev(s["wind"][idx], w0)
-        raw.append(dict(
-            probability=prob,
-            demand_mw=s["demand"][idx].round(1).tolist(),
-            solar_mw=s["solar"][idx].round(1).tolist(),
-            wind_mw=s["wind"][idx].round(1).tolist(),
-            label=label(dd, sd, wd),
-            peak_net_load_mw=float(s["net"][idx].max()),
-            demand_dev_pct=dd, solar_dev_pct=sd, wind_dev_pct=wd,
+    used, notes = req.generator, []
+    probability, neff = None, None
+    if used == "v4" and base.demand_margin_mw is None:
+        used = "v3"
+        notes.append("기준 예측에 90% 구간(m_t)이 없어 v3 로 폴백했다")
+    if used == "v4":
+        bins, probability, neff, bin_notes = v4_bins(base)
+        notes += bin_notes
+        rows = _v4(demand, np.asarray(base.demand_margin_mw, dtype=float), bins)
+        built = CFG["v4_table"].get("weather_input")
+        if base.weather_input and built and base.weather_input != built:
+            notes.append(f"기준 예측의 기상({base.weather_input})과 확률표를 만든 기상({built})이 "
+                         "다르다 — 오차 분포가 맞지 않을 수 있다")
+    else:
+        rows = _v3(req, demand)
+
+    scenarios = []
+    for sid, label, prob, raw in rows:
+        d = np.maximum(raw, 0.0)
+        scenarios.append(ScenarioDetail(
+            scenario_id=sid, probability=prob,
+            demand_mw=d.tolist(), solar_mw=solar.tolist(), wind_mw=wind.tolist(),
+            label=label,
+            peak_net_load_mw=float((d - solar - wind).max()),
+            demand_dev_pct=float((d.sum() - demand.sum()) / demand.sum() * 100)
+            if demand.sum() else 0.0,
+            solar_dev_pct=0.0, wind_dev_pct=0.0,
         ))
-    raw.sort(key=lambda r: r["peak_net_load_mw"], reverse=True)
-    scenarios = [ScenarioDetail(scenario_id=f"S{i + 1:02d}", **r) for i, r in enumerate(raw)]
-
-    def band(x: np.ndarray) -> Band:
-        p = np.percentile(x, CFG["band_percentiles"], axis=0).round(1)
-        return Band(p5=p[0].tolist(), p50=p[1].tolist(), p95=p[2].tolist())
 
     return ScenarioSetResponse(
-        horizon_h=len(d0), n_samples=req.n_samples, seed=req.seed, base=base,
-        scenarios=scenarios, net_load_band=band(s["net"]), demand_band=band(s["demand"]),
-        checks=checks(req, base, s, scenarios),
+        horizon_h=len(demand), generator=used, generator_note="; ".join(notes) or None,
+        v4_probability=probability, n_eff=neff, base=base, scenarios=scenarios,
+        checks=checks(base, scenarios, np.array([r[3] for r in rows]), neff),
     )

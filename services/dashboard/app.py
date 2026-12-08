@@ -254,6 +254,13 @@ def fetch_collector(base_url: str, name: str, limit: int) -> ApiResult:
 
 
 @st.cache_data(ttl=CFG.cache_ttl_s, show_spinner=False)
+def fetch_dispatch_base(base_url: str) -> ApiResult:
+    """GET /dispatch/base. MILP 가 쓴 기준 예측 (dispatch_api 가 시 단위로 캐시한다)."""
+    return logic.call_api("GET", f"{base_url}{API_PREFIX}/dispatch/base",
+                          timeout=CFG.api.timeout_short_s)
+
+
+@st.cache_data(ttl=CFG.cache_ttl_s, show_spinner=False)
 def fetch_stochastic_latest(base_url: str) -> ApiResult:
     """GET /dispatch/stochastic/latest. dispatch_api 가 미리 계산해 둔 결과라 바로 온다."""
     return logic.call_api("GET", f"{base_url}{API_PREFIX}/dispatch/stochastic/latest",
@@ -351,7 +358,8 @@ def forecast_result(ctx: Context) -> tuple[pd.DataFrame, dict, bool, float | Non
 def stochastic_result(ctx: Context, label: str = "") -> tuple[dict, str]:
     """(VSS 요약, 출처 태그). dispatch_api 의 미리 계산 결과를 쓰고, 없으면 목업.
 
-    결과에는 계산 조건(seed·예비율·계산 시각)이 같이 들어 있다 (logic.parse_stochastic_latest).
+    결과에는 계산 조건(예비율·계산 시각·시나리오 생성기)이 같이 들어 있다
+    (logic.parse_stochastic_latest).
     """
     prefix = f"{label} " if label else ""
     res = (
@@ -374,7 +382,24 @@ def stochastic_result(ctx: Context, label: str = "") -> tuple[dict, str]:
     return mock, mock_tag(f"{prefix}목업")
 
 
+class _FailedError(Exception):
+    """캐시 함수 안에서 실패 응답을 밖으로 내보낸다 (st.cache_data 는 예외를 캐시하지 않는다)."""
+
+    def __init__(self, result: ApiResult) -> None:
+        super().__init__(result.error)
+        self.result = result
+
+
 @st.cache_data(ttl=CFG.api.ttl_range_s, show_spinner="MILP 급전 계획 계산 중…")
+def _fetch_milp_ok(base_url: str, payload_items: tuple, timeout: float) -> ApiResult:
+    """성공한 MILP 응답만 캐시한다. 실패는 _FailedError 로 올린다."""
+    res = logic.call_api("POST", f"{base_url}{API_PREFIX}/dispatch/milp",
+                         payload=dict(payload_items), timeout=timeout)
+    if not res.ok:
+        raise _FailedError(res)
+    return res
+
+
 def fetch_milp(base_url: str, ess_mode: str | None, timeout: float,
                use_ess: bool = True, include_units: bool = False,
                carbon_reduction: bool = False) -> ApiResult:
@@ -383,7 +408,8 @@ def fetch_milp(base_url: str, ess_mode: str | None, timeout: float,
 
     ess_mode None 은 config/ess.yaml 기본(cost). 유닛 x 시간 급전값(응답 ~70KB)과 탄소 감축
     계획(solve 1회 추가)은 화면이 실제로 쓰는 기본 계획에서만 받는다 — ESS 피크용·ESS 전후
-    비교용 호출까지 켜면 같은 화면에서 solve 가 3번 더 돈다.
+    비교용 호출까지 켜면 같은 화면에서 solve 가 3번 더 돈다. 실패(시간 초과 등)는 캐시하지
+    않아 서버가 풀리면 다음 새로고침에 바로 다시 부른다.
     """
     payload: dict = {"include_units": include_units,
                      "include_carbon_reduction": carbon_reduction}
@@ -391,8 +417,10 @@ def fetch_milp(base_url: str, ess_mode: str | None, timeout: float,
         payload["ess_mode"] = ess_mode
     if not use_ess:
         payload["use_ess"] = False
-    return logic.call_api("POST", f"{base_url}{API_PREFIX}/dispatch/milp", payload=payload,
-                          timeout=timeout)
+    try:
+        return _fetch_milp_ok(base_url, tuple(sorted(payload.items())), timeout)
+    except _FailedError as e:
+        return e.result
 
 
 def milp_result(ctx: Context, ess_mode: str | None = None, use_ess: bool = True) -> dict | None:
@@ -1557,12 +1585,14 @@ def page_vpp_view() -> None:
     계획·예측이 없으면 화면이 비어 있다고 말한다.
     """
     ctx = _ctx()
-    renew = logic.parse_renewables({})
-    if ctx.health["forecast_api"].ok:
-        res = fetch_forecast(ctx.urls["forecast_api"], ctx.settings.timeout_s)
+    # 태양광·풍력은 MILP 계획이 쓴 기준 예측 그대로 (dispatch_api). forecast_api 를 따로 부르면
+    # 실시간 계획일과 날짜가 어긋난다 (태양광·풍력 실측이 4주쯤 늦어 예측 시작이 다르다)
+    renew = logic.parse_base_renewables({})
+    if ctx.health["dispatch_api"].ok:
+        res = fetch_dispatch_base(ctx.urls["dispatch_api"])
         try:
             if res.ok:
-                renew = logic.parse_renewables(res.data)
+                renew = logic.parse_base_renewables(res.data)
         except (KeyError, TypeError, ValueError):
             pass
     smp_res = fetch_collector(ctx.urls["collector"], "smp", 1)
@@ -1751,13 +1781,16 @@ def render_optimization_detail(ctx: Context) -> None:
         vss.get("base_source"), "알 수 없음"
     )
     window = f'{vss["start"]:%Y-%m-%d %H시}부터 24시간, ' if vss.get("start") is not None else ""
+    gen = {"v4": "v4: 예측구간 x 과거 오차 분포", "v3": "v3: 예측 수요 ±단계, 균등 확률"}.get(
+        vss.get("scenario_generator"), "생성기 알 수 없음"
+    )
     cond = (
         f" 계산 조건: {window}기준 {base}, "
-        f'시나리오 {vss["n_scenarios"]}개 (seed {vss["seed"]}), '
+        f'시나리오 {vss["n_scenarios"]}개 ({gen}), '
         f'{logic.reserve_text(vss["reserve_ratio"], vss["reserve_mw"])}, '
         f'풀이 {vss["status"]} {vss["solve_time_s"]:.0f}초 '
         f"({limit})."
-        if "seed" in vss else ""
+        if "reserve_ratio" in vss else ""
     )
     st.caption(
         "VSS = EEV − RP, VSS% = VSS / EEV. EEV 는 평균 시나리오(EV) 해의 1단계를 고정하고 "

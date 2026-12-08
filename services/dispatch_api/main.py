@@ -6,6 +6,8 @@
     POST /api/v1/dispatch/milp  UC + 경제급전 MILP (formulation.md 4장)
     POST /api/v1/dispatch/stochastic         Two-Stage + VSS (formulation.md 8~9절)
     GET  /api/v1/dispatch/stochastic/latest  대시보드용 미리 계산 결과 (precompute.py)
+    GET  /api/v1/dispatch/stochastic/mix/latest  발전원 조합별 VSS (대시보드 Two-Stage 탭)
+    GET  /api/v1/dispatch/base   MILP·VSS 가 쓰는 기준 예측 (대시보드 통합 관제의 태양광·풍력)
 
 ESS·탄소 전후 비교·위기 시나리오는 추후 추가한다.
 route 는 검증·호출·직렬화만 한다. 로직은 service.py 와 그 아래 모듈에 있다.
@@ -17,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from forecast_client import resolve_base
+from forecast_client import ForecastUnavailableError, cached_latest_base, resolve_base
 
 import precompute
 import service
@@ -26,17 +28,19 @@ from loaders.config_loader import ConfigError
 from loaders.data_loader import DataError
 from milp import SolverUnavailableError
 from precompute import today_start
-from scenarios import generate, with_defaults
+from scenarios import generate
 from shared.constants import API_PREFIX
 from shared.schemas import (
     MilpRequest,
     MilpResponse,
     ParetoRequest,
     ParetoResponse,
+    ScenarioProfile,
     ScenarioRequest,
     ScenarioSetResponse,
     SolverOptions,
     StochasticLatest,
+    StochasticMixLatest,
     StochasticRequest,
     StochasticResponse,
 )
@@ -47,13 +51,14 @@ logging.basicConfig(level=logging.INFO)
 # config/stochastic.yaml 이 없으면 scenarios 를 불러올 때 이미 FileNotFoundError 로 멈춘다.
 # 숫자 파라미터를 코드 기본값으로 대신하지 않는다 (CLAUDE.md 규칙 1·3).
 _PRECOMPUTE = precompute.LatestStore(precompute.load_config())
+_MIX = precompute.MixStore(_PRECOMPUTE.cfg)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """서버가 뜰 때 VSS 미리 계산 스레드를 띄우고, 내려갈 때 멈춘다."""
     stop = threading.Event()
-    precompute.start_background(_PRECOMPUTE, stop)
+    precompute.start_background(_PRECOMPUTE, stop, _MIX)
     yield
     stop.set()
 
@@ -74,7 +79,10 @@ def create_scenarios(req: ScenarioRequest) -> ScenarioSetResponse:
     """
     if req.base is None:
         req = req.model_copy(update={"base": resolve_base()})
-    return generate(req)
+    try:
+        return generate(req)
+    except ValueError as e:  # v4 확률표에 빈 칸 (시나리오가 칸 수보다 적어진다)
+        raise HTTPException(422, str(e)) from e
 
 
 @app.post(f"{API_PREFIX}/dispatch/milp", response_model=MilpResponse)
@@ -105,16 +113,24 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
     """
     start = req.start or today_start()
     scenarios = req.scenarios
-    base_source = "request"
+    base_source = generator = "request"
+    probability = neff = None
     if scenarios is None:
         base = req.base or resolve_base()
         if req.base is None:
             base_source = base.source or "config"
             if base.start is not None:
                 start = base.start
-        # 비운 seed·n_scenarios 는 config 의 scenario_generator 값 (seed=0 도 그대로 쓴다)
-        gen = with_defaults(ScenarioRequest(n_scenarios=req.n_scenarios, seed=req.seed, base=base))
-        scenarios = generate(gen).scenarios
+        # 비운 generator·demand_steps·demand_step_pct 는 generate 가 config 값으로 채운다
+        try:
+            gen = generate(ScenarioRequest(
+                generator=req.generator, demand_steps=req.demand_steps,
+                demand_step_pct=req.demand_step_pct, base=base,
+            ))
+        except ValueError as e:  # v4 확률표에 빈 칸
+            raise HTTPException(422, str(e)) from e
+        scenarios, generator = gen.scenarios, gen.generator
+        probability, neff = gen.v4_probability, gen.n_eff
     if len({len(s.demand_mw) for s in scenarios}) != 1:
         raise HTTPException(422, "시나리오 길이가 서로 다르다")
     d = stochastic.load_request_defaults()
@@ -140,7 +156,9 @@ def dispatch_stochastic(req: StochasticRequest) -> StochasticResponse:
         raise HTTPException(422, str(e)) from e
     except RuntimeError as e:
         raise HTTPException(500, str(e)) from e
-    return result.model_copy(update={"base_source": base_source})
+    return result.model_copy(update={"base_source": base_source, "scenario_generator": generator,
+                                     "scenario_probability": probability,
+                                     "scenario_n_eff": neff})
 
 
 @app.get(f"{API_PREFIX}/dispatch/stochastic/latest", response_model=StochasticLatest)
@@ -160,3 +178,22 @@ def dispatch_pareto(req: ParetoRequest) -> ParetoResponse:
         raise HTTPException(status_code=500, detail=f"config 오류: {exc}") from exc
     except SolverUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get(f"{API_PREFIX}/dispatch/stochastic/mix/latest", response_model=StochasticMixLatest)
+def dispatch_stochastic_mix_latest() -> StochasticMixLatest:
+    """서버가 계획일마다 계산해 둔 발전원 조합 15개 VSS (대시보드 Two-Stage 탭용)."""
+    return _MIX.snapshot()
+
+
+@app.get(f"{API_PREFIX}/dispatch/base", response_model=ScenarioProfile)
+def dispatch_base() -> ScenarioProfile:
+    """MILP (demand_source=forecast) 와 VSS 가 쓰는 기준 예측 (수요·태양광·풍력, 계획일 24h).
+
+    대시보드가 계획과 같은 태양광·풍력을 보여 주게 한다. forecast_api 를 못 쓰면 503
+    (MILP 도 이때 예측 기준으로 풀지 못한다).
+    """
+    try:
+        return cached_latest_base()
+    except ForecastUnavailableError as e:
+        raise HTTPException(503, str(e)) from e

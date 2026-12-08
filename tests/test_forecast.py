@@ -314,6 +314,19 @@ def test_future_exog_beyond_data_uses_profile(raw):
     assert exog[features.feature_columns("wind")].isna().sum().sum() == 0
 
 
+def test_future_exog_uses_weather_override(raw):
+    """요청이 준 예보가 있는 시각·컬럼만 관측값 대신 예보를 쓴다."""
+    hist = raw["demand"].iloc[:-24]
+    plain = forecast_engine._future_exog("demand", hist, 24)
+    times = plain["datetime"].iloc[:6]
+    override = pd.DataFrame({"temperature_c": 30.0}, index=pd.DatetimeIndex(times))
+    exog = forecast_engine._future_exog("demand", hist, 24, override)
+    assert (exog["temperature_c"].iloc[:6] == 30.0).all()
+    assert exog["temperature_c"].iloc[6:].tolist() == plain["temperature_c"].iloc[6:].tolist()
+    assert exog["irradiance"].tolist() == plain["irradiance"].tolist()  # 안 준 컬럼은 그대로
+    assert (exog["cdh"].iloc[:6] == 6.0).all()  # 파생 피처도 예보로 계산된다 (30 - 24)
+
+
 def test_backtest_shapes(raw, boosters):
     origins = list(pd.date_range("2026-01-20", periods=3, freq="D"))
     bt = forecast_engine.backtest("wind", boosters["wind"], raw["wind"], origins, 24)
@@ -413,6 +426,20 @@ def test_api_forecast_all(client):
     assert len(data["forecasts"]["demand"]["points"]) == 24
 
 
+def test_api_weather_override_changes_demand_only(client):
+    base = client.post("/api/v1/forecast", json=_body()).json()["forecasts"]
+    times = [p["datetime"] for p in base["demand"]["points"]]
+    hot = [{"datetime": t, "temperature_c": 40.0, "irradiance": 0.0} for t in times]
+    got = client.post("/api/v1/forecast", json=_body(weather_override=hot)).json()["forecasts"]
+    changed = [p["predicted"] for p in got["demand"]["points"]]
+    assert changed != [p["predicted"] for p in base["demand"]["points"]]
+    # 태양광·풍력에는 적용하지 않는다 (태양광 "irradiance" 는 같은 이름의 다른 입력)
+    for t in ("solar", "wind"):
+        assert got[t]["points"] == base[t]["points"] and got[t]["weather_input"] == "observed"
+    assert got["demand"]["weather_input"] == "forecast"
+    assert base["demand"]["weather_input"] == "observed"
+
+
 def test_api_errors(client, saved_dir):
     assert client.post("/api/v1/forecast", json=_body(horizon_hours=10)).status_code == 422
     # quantile 구간은 미구현 → conformal로 몰래 바꾸지 않고 501
@@ -464,3 +491,119 @@ def test_lstm_train_and_serve(tmp_path, monkeypatch):
     res = forecast_engine.run_forecast("demand", START, end, 48, model_name="lstm")
     assert res["model_used"] == "lstm" and len(res["points"]) == 48
     assert all(p["lower_bound"] <= p["predicted"] <= p["upper_bound"] for p in res["points"])
+
+
+# --- 월별 백테스트 모델 (models/backtest_lstm.py, model_asof) -------------------------
+
+
+def _backtest_module():
+    models_dir = str(FORECAST_DIR / "models")
+    if models_dir not in sys.path:
+        sys.path.insert(0, models_dir)
+    import backtest_lstm
+
+    return backtest_lstm
+
+
+def test_backtest_cutoff_is_day_before_decision_hour():
+    pytest.importorskip("torch")
+    bt = _backtest_module()
+    assert bt.cutoff_for("2025-12", 11) == pd.Timestamp("2025-11-30 11:00")
+    assert bt.months("2025-12", 3) == ["2025-12", "2026-01", "2026-02"]
+
+
+def test_backtest_month_trains_only_before_cutoff_and_serves(tmp_path, monkeypatch, raw):
+    """그 달 모델은 cutoff 까지의 데이터로만 학습하고, model_asof 로 불러 예측한다."""
+    pytest.importorskip("torch")
+    bt = _backtest_module()
+    monkeypatch.setattr(bt, "CALIB_DAYS", 9)
+    import train_lstm
+
+    df = train_lstm.prepare(raw["demand"], "demand").reset_index(drop=True)
+    seen_max = []
+    real_train = bt.train_model
+
+    def spy(data, cols, epochs):
+        seen_max.append(data["datetime"].max())
+        return real_train(data, cols, epochs)
+
+    monkeypatch.setattr(bt, "train_model", spy)
+    ev = bt.train_month(df, "2026-02", 11, out_dir=tmp_path / "backtest", epochs=1)
+    cutoff = pd.Timestamp("2026-01-31 11:00")
+    assert ev["cutoff"] == str(cutoff) and ev["pi_type"] == "horizon_hour"
+    assert max(seen_max) == cutoff  # cutoff 뒤의 데이터는 학습에 들어가지 않는다
+    assert (tmp_path / "backtest" / "demand_lstm_2026-02.pt").exists()
+
+    monkeypatch.setattr(forecast_engine, "SAVED_DIR", tmp_path)
+    res = forecast_engine.run_forecast("demand", START, str(cutoff), 36, model_asof="2026-02")
+    assert res["model_used"] == "lstm@2026-02" and len(res["points"]) == 36
+    with pytest.raises(FileNotFoundError):  # 없는 달은 서빙 모델로 대체하지 않는다
+        forecast_engine.run_forecast("demand", START, str(cutoff), 36, model_asof="2026-03")
+
+
+def test_api_model_asof_is_demand_only(client):
+    r = client.post("/api/v1/forecast", json=_body(target="solar", model_asof="2026-02"))
+    assert r.status_code == 422
+    assert client.post("/api/v1/forecast", json=_body(model_asof="26-02")).status_code == 422
+
+
+def test_saved_lgbm_models_load_in_working_tree():
+    """저장된 LightGBM 모델 파일이 작업 폴더에서 그대로 읽힌다.
+
+    Windows git(core.autocrlf)이 *.txt 를 CRLF 로 바꾸면 LightGBM 이 "Model format error" 로
+    프로세스째 죽는다 (이미지는 작업 폴더를 복사해 만든다). 그래서 별도 프로세스에서 읽어 본다.
+    """
+    import subprocess
+
+    for t in ("demand", "solar", "wind"):
+        path = FORECAST_DIR / "models" / "saved" / f"{t}_lgbm.txt"
+        assert b"\r\n" not in path.read_bytes()[:4096], f"{path.name} 이 CRLF 다 (.gitattributes)"
+        code = f"import lightgbm as lgb; lgb.Booster(model_file={str(path)!r})"
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=120)
+        assert r.returncode == 0, f"{path.name} 을 못 읽는다"
+
+
+# --- 실시간 Day-ahead: 실측이 늦게 들어오는 태양광·풍력 (start_at_end_date, 지점별 예보) ---------
+
+
+def test_future_exog_can_start_after_data_end(raw):
+    """direct 모델은 과거 발전량을 안 쓰므로, 데이터가 끝난 뒤의 시각부터도 예측 표를 만든다."""
+    hist = raw["solar"].iloc[:-72]
+    start = hist["datetime"].max() + pd.Timedelta(hours=49)
+    exog = forecast_engine._future_exog("solar", hist, 24, future_start=start)
+    assert exog["datetime"].iloc[0] == start and len(exog) == 24
+
+
+def test_run_forecast_start_at_end_date_for_direct(saved_dir):
+    data_end = pd.Timestamp(START) + pd.Timedelta(days=N_DAYS) - pd.Timedelta(hours=1)
+    end = str(data_end + pd.Timedelta(days=2))  # 데이터보다 이틀 뒤가 결정 시각
+    res = forecast_engine.run_forecast("solar", START, end, 24, model_name="lightgbm",
+                                       start_at_end_date=True)
+    assert pd.Timestamp(res["points"][0]["datetime"]) == pd.Timestamp(end) + pd.Timedelta(hours=1)
+    with pytest.raises(ValueError):  # 과거 값이 필요한 모델 (수요 recursive, LSTM) 은 안 된다
+        forecast_engine.run_forecast("demand", START, end, 24, model_name="lightgbm",
+                                     start_at_end_date=True)
+
+
+def test_api_weather_override_per_station_for_renewables(client):
+    """지점별 예보를 모두 주면 태양광·풍력도 예보를 쓰고, 일부만 주면 관측을 쓴다."""
+    base = client.post("/api/v1/forecast", json=_body()).json()["forecasts"]
+    times = [p["datetime"] for p in base["solar"]["points"]]
+    sol = {f"irradiance_{s}": 0.0 for s in data_client.SOLAR_STATIONS} | {"irradiance": 0.0}
+    full = [{"datetime": t, **sol} for t in times]
+    got = client.post("/api/v1/forecast", json=_body(weather_override=full)).json()["forecasts"]
+    assert got["solar"]["weather_input"] == "forecast"
+    assert max(p["predicted"] for p in got["solar"]["points"]) < \
+        max(p["predicted"] for p in base["solar"]["points"])  # 일사량 0 이면 거의 안 나온다
+    assert got["demand"]["weather_input"] == "observed"  # 기온이 없으니 수요는 관측
+    part = [{"datetime": t, "irradiance": 0.0} for t in times]  # 지점별 값이 없다
+    got = client.post("/api/v1/forecast", json=_body(weather_override=part)).json()["forecasts"]
+    assert got["solar"]["weather_input"] == "observed"
+
+
+def test_api_start_at_end_date_needs_direct_model(client):
+    r = client.post("/api/v1/forecast", json=_body(target="solar", start_at_end_date=True))
+    assert r.status_code == 422  # model auto(LSTM) 는 과거 발전량이 필요하다
+    r = client.post("/api/v1/forecast",
+                    json=_body(target="solar", model="lightgbm", start_at_end_date=True))
+    assert r.status_code == 200
