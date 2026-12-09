@@ -32,8 +32,9 @@ sys.path.insert(0, str(REPO_ROOT / "services" / "dispatch_api"))
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import baseline  # noqa: E402
 import measure_dispatch_kpi as kpi  # noqa: E402
+
+import baseline  # noqa: E402
 import milp  # noqa: E402
 from loaders.config_loader import (  # noqa: E402
     load_ess,
