@@ -6,10 +6,9 @@
 #   - 수력 0: 되돌림
 #   - 원자력 80%: 그대로 (현행 감발 하한, 프레시안 2026-02-24)
 #   - 이전 값: 유연탄 60%, LNG 48%, 국내탄 40%, 수력 0
-# [적용 2026-12-03] 무부하 비용 비중 no_load_frac (k): 유연탄 · 국내탄 0.033, LNG 0.058
-#   - 시간당 비용 = k x 단가 x p_max x u + (1 - k) x 단가 x p (켜져 있기만 해도 드는 비용)
-#   - 값: KPG 193 무부하 비용 계수에서 정한 milp-noload 5689e2f 값 그대로 [미정]
-#   - 원자력 · 수력은 0 (항목 없음)
+# [적용 2026-12-09] 무부하 비용 no_load_frac 제거 (항목을 두지 않으면 0 = 반영 안 함)
+#   - 이전 값(2026-12-03, 3a68180): 유연탄 · 국내탄 0.033, LNG 0.058 (KPG 193 계수, [미정])
+#   - 시간당 비용 식은 k = 0 이면 단가 x p 로 돌아간다. 다시 쓰려면 발전기마다 no_load_frac 를 적는다.
 generators:
 - id: nuclear_1  # 새울 1호기
   fuel: nuclear
@@ -88,7 +87,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
-  no_load_frac: 0.033
 - id: coal_2  # 태안 10호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
@@ -101,7 +99,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
-  no_load_frac: 0.033
 - id: coal_3  # 삼척블루파워 1호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
@@ -114,7 +111,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
-  no_load_frac: 0.033
 - id: coal_4  # 삼척블루파워 2호기
   fuel: bituminous_coal
   p_max_mw: 8088.7
@@ -127,7 +123,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 1
   init_state_h: 6
-  no_load_frac: 0.033
 - id: coal_5  # 고성하이 1호기
   fuel: bituminous_coal
   p_max_mw: 8011.7
@@ -140,7 +135,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
-  no_load_frac: 0.033
 - id: anthracite_1  # 동해 1호기
   fuel: anthracite
   p_max_mw: 200
@@ -153,7 +147,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
-  no_load_frac: 0.033
 - id: anthracite_2  # 동해 2호기
   fuel: anthracite
   p_max_mw: 200
@@ -166,7 +159,6 @@ generators:
   co2_ton_per_mwh: 0.991
   u_init: 0
   init_state_h: 6
-  no_load_frac: 0.033
 - id: lng_1  # 울산GPS
   fuel: lng
   p_max_mw: 11303.3
@@ -179,7 +171,6 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 1
   init_state_h: 2
-  no_load_frac: 0.058
 - id: lng_2  # 통영에코파워
   fuel: lng
   p_max_mw: 9322.7
@@ -192,7 +183,6 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 1
   init_state_h: 2
-  no_load_frac: 0.058
 - id: lng_3  # 여주천연가스
   fuel: lng
   p_max_mw: 9212.1
@@ -205,7 +195,6 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
-  no_load_frac: 0.058
 - id: lng_4  # 신평택
   fuel: lng
   p_max_mw: 8659.4
@@ -218,7 +207,6 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
-  no_load_frac: 0.058
 - id: lng_5  # 파주문산 1호기
   fuel: lng
   p_max_mw: 8290.9
@@ -231,7 +219,6 @@ generators:
   co2_ton_per_mwh: 0.549
   u_init: 0
   init_state_h: 2
-  no_load_frac: 0.058
 - id: hydro_1  # 충주 1호기
   fuel: hydro
   fuel_cost_krw_per_mwh: 0
